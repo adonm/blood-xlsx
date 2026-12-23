@@ -14,7 +14,7 @@ Built solely on Blood's standard library (`std.compress.deflate`, `std.hash.crc3
 
 ## Installation
 
-Add `xlsx` to your Blood package (targets Blood `v0.0.19`):
+Add `xlsx` to your Blood package (targets Blood `v0.0.21`):
 
 ```sh
 blood pkg add --name xlsx github:adonm/blood-xlsx@v0.1.0
