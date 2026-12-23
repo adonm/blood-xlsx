@@ -1,0 +1,758 @@
+namespace xlsx
+
+// ── Test Helpers ─────────────────────────────────────────────────────────────
+
+priv fn draw_xml_safe_text(mut t: std.Tape) -> str {
+    let alphabet = [
+        "a", "b", "Z", "0", "9", " ", "\t", "\n", "\r",
+        "&", "<", ">", "\"", "'", "/", "\\", "!", "?",
+        "&amp;", "<tag>", "]]>", "café", "日本語", "📊",
+    ]
+    let len = t.uint_span(0, 12)
+    let out = std.bytes.Bytes.new()
+    for _i in 0..len {
+        let idx = t.pick(alphabet.len())
+        out.push_str(alphabet[idx])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn draw_sheet_name(mut t: std.Tape, suffix: u64) -> str {
+    let prefixes = [
+        "Sheet",
+        "Sales & Q",
+        "Data <v>",
+        "Quote \"'\"",
+        "Résumé ",
+        "表",
+    ]
+    let p = prefixes[t.pick(prefixes.len())]
+    "${p}_${suffix}"
+}
+
+priv fn draw_cell(mut t: std.Tape) -> Cell {
+    let kind = t.pick(6)
+    if kind == 0 {
+        return .Empty
+    }
+    if kind == 1 {
+        return .Text(draw_xml_safe_text(mut t))
+    }
+    if kind == 2 {
+        let mode = t.pick(4)
+        if mode == 0 { return .Integer(0) }
+        if mode == 1 { return .Integer(t.int_span(-1000, 1000)) }
+        if mode == 2 { return .Integer(t.int_span(-1_000_000_000_000, 1_000_000_000_000)) }
+        return .Integer(if t.bool() { std.i64.MAX } else { std.i64.MIN })
+    }
+    if kind == 3 {
+        let mode = t.pick(4)
+        if mode == 0 { return .Number(0.0) }
+        if mode == 1 { return .Number(t.int_span(-500, 500).to_f64()) }
+        if mode == 2 {
+            let num = t.int_span(-100_000, 100_000).to_f64()
+            let den = t.uint_span(1, 1000).to_f64()
+            return .Number(num / den)
+        }
+        let samples: Vec<f64> = [0.5, -0.25, 19.95, 3.141592653589793, 1e-9, -1e15, 1e20]
+        return .Number(samples[t.pick(samples.len())])
+    }
+    if kind == 4 {
+        return .Bool(t.bool())
+    }
+    // Repeated strings to exercise shared-string table deduplication.
+    let shared = ["", "alpha", "  padded  ", "A & B <C>", "line1\nline2"]
+    .Text(shared[t.pick(shared.len())].clone())
+}
+
+priv fn cells_equal(a: Cell, b: Cell) -> bool {
+    match a {
+        .Empty => b is .Empty
+        .Text(sa) => if b is .Text(sb) { sa == sb } else { false }
+        .Integer(ia) => if b is .Integer(ib) { ia == ib } else { false }
+        .Bool(ba) => if b is .Bool(bb) { ba == bb } else { false }
+        .Number(fa) => if b is .Number(fb) {
+            if fa == fb {
+                true
+            } else {
+                let diff = std.f64.abs(fa - fb)
+                let scale = std.f64.max(1.0, std.f64.max(std.f64.abs(fa), std.f64.abs(fb)))
+                diff <= scale * 1e-12
+            }
+        } else {
+            false
+        }
+    }
+}
+
+priv fn sheets_semantically_equal(a: Sheet, b: Sheet) -> bool {
+    if a.name != b.name { return false }
+    if a.row_count() != b.row_count() { return false }
+    let cols = std.num.max(a.col_count(), b.col_count())
+    for r in 0..a.row_count() {
+        for c in 0..cols {
+            if !cells_equal(a.cell(r, c), b.cell(r, c)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn build_zip64_archive(entries: [ZipEntry]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let cd = std.bytes.Bytes.new()
+    let count: u64 = 0
+
+    for i in 0..entries.len() {
+        let name_bytes: [u8] = entries[i].path
+        let raw = entries[i].data.view_of()
+        let crc = std.hash.crc32(raw)
+        let comp = std.compress.deflate.deflate(raw)
+        let lho = out.len()
+
+        // Local file header
+        out.push_u32_le(ZIP_SIG_LOCAL)
+        out.push_u16_le(45u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(ZIP_METHOD_DEFLATE)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(comp.len().to_u32())
+        out.push_u32_le(raw.len().to_u32())
+        out.push_u16_le(name_bytes.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(name_bytes)
+        out.push_bytes(comp.view_of())
+
+        // Central directory header with ZIP64 sentinels + 0x0001 extra field (24 bytes payload)
+        cd.push_u32_le(ZIP_SIG_CENTRAL)
+        cd.push_u16_le(45u16)
+        cd.push_u16_le(45u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(ZIP_METHOD_DEFLATE)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(crc)
+        cd.push_u32_le(0xFFFFFFFFu32)
+        cd.push_u32_le(0xFFFFFFFFu32)
+        cd.push_u16_le(name_bytes.len().to_u16())
+        cd.push_u16_le(28u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(0u32)
+        cd.push_u32_le(0xFFFFFFFFu32)
+        cd.push_bytes(name_bytes)
+        // ZIP64 extra field: tag 0x0001, size 24 (uncomp, comp, lho)
+        cd.push_u16_le(0x0001u16)
+        cd.push_u16_le(24u16)
+        cd.push_u64_le(raw.len())
+        cd.push_u64_le(comp.len())
+        cd.push_u64_le(lho)
+        count += 1
+    }
+
+    let cd_offset = out.len()
+    let cd_size = cd.len()
+    out.push_bytes(cd.view_of())
+
+    // ZIP64 EOCD record (56 bytes)
+    let z64_eocd_offset = out.len()
+    out.push_u32_le(ZIP_SIG_ZIP64_EOCD)
+    out.push_u64_le(44)
+    out.push_u16_le(45u16)
+    out.push_u16_le(45u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u64_le(count)
+    out.push_u64_le(count)
+    out.push_u64_le(cd_size)
+    out.push_u64_le(cd_offset)
+
+    // ZIP64 EOCD locator (20 bytes)
+    out.push_u32_le(ZIP_SIG_ZIP64_LOC)
+    out.push_u32_le(0u32)
+    out.push_u64_le(z64_eocd_offset)
+    out.push_u32_le(1u32)
+
+    // Classic EOCD with 0xFFFFFFFF sentinels
+    out.push_u32_le(ZIP_SIG_EOCD)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0xFFFFu16)
+    out.push_u16_le(0xFFFFu16)
+    out.push_u32_le(0xFFFFFFFFu32)
+    out.push_u32_le(0xFFFFFFFFu32)
+    out.push_u16_le(0u16)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ── Unit Tests ───────────────────────────────────────────────────────────────
+
+test "single sheet roundtrip with all cell types xml entities and whitespace" {
+    let sheet = Sheet.new("Sales & Q1", [
+        [.Text("id"), .Text("note"), .Text("price"), .Text("active"), .Text("extra")],
+        [.Integer(1), .Text("A & B <\"quoted\"> 'ok'"), .Number(19.95), .Bool(true), .Text("")],
+        [.Integer(2), .Empty, .Empty, .Bool(false), .Integer(std.i64.MIN)],
+        [.Integer(std.i64.MAX), .Text("  padded\t\n\r "), .Number(42.0), .Empty, .Number(-0.125)],
+        [.Integer(0), .Text("A & B <\"quoted\"> 'ok'"), .Number(0.0), .Bool(true), .Text("café 📊")],
+    ])
+
+    let bytes = write_sheet(sheet)?
+
+    let names = list_sheets(bytes.view_of())?
+    assert names.len() == 1
+    assert names[0] == "Sales & Q1"
+
+    // Exact and case-insensitive sheet lookup
+    let s_exact = read_sheet(bytes.view_of(), "Sales & Q1")?
+    let s_ci = read_sheet(bytes.view_of(), "sales & q1")?
+    assert s_exact == s_ci
+    assert s_exact.name == "Sales & Q1"
+    assert s_exact.row_count() == 5
+    assert s_exact.col_count() == 5
+    assert !s_exact.is_empty()
+
+    assert s_exact.cell(0, 0).as_text() == .Some("id")
+    assert s_exact.cell(1, 0) == .Integer(1)
+    assert s_exact.cell(1, 0).as_integer() == .Some(1)
+    assert s_exact.cell(1, 0).as_number() == .Some(1.0)
+    assert s_exact.cell(1, 1) == .Text("A & B <\"quoted\"> 'ok'")
+    assert s_exact.cell(1, 2) == .Number(19.95)
+    assert s_exact.cell(1, 2).as_number() == .Some(19.95)
+    assert s_exact.cell(1, 2).as_integer().is_none()
+    assert s_exact.cell(1, 3) == .Bool(true)
+    assert s_exact.cell(1, 3).as_bool() == .Some(true)
+    assert s_exact.cell(1, 4) == .Text("")
+
+    assert s_exact.cell(2, 1).is_empty()
+    assert s_exact.cell(2, 2).is_empty()
+    assert s_exact.cell(2, 3) == .Bool(false)
+    assert s_exact.cell(2, 4) == .Integer(std.i64.MIN)
+
+    assert s_exact.cell(3, 0) == .Integer(std.i64.MAX)
+    assert s_exact.cell(3, 1) == .Text("  padded\t\n\r ")
+    // Integral float stays `.Number(42.0)` distinct from `.Integer(42)`
+    assert s_exact.cell(3, 2) == .Number(42.0)
+    assert s_exact.cell(3, 3).is_empty()
+    assert s_exact.cell(3, 4) == .Number(-0.125)
+
+    assert s_exact.cell(4, 0) == .Integer(0)
+    assert s_exact.cell(4, 1) == .Text("A & B <\"quoted\"> 'ok'")
+    assert s_exact.cell(4, 2) == .Number(0.0)
+    assert s_exact.cell(4, 4) == .Text("café 📊")
+
+    // Out-of-bounds cell access safely returns `.Empty`
+    assert s_exact.cell(99, 0).is_empty()
+    assert s_exact.cell(0, 99).is_empty()
+
+    // Display formatting
+    assert Cell.Empty.to_str() == ""
+    assert Cell.Text("hi").to_str() == "hi"
+    assert Cell.Integer(-7).to_str() == "-7"
+    assert Cell.Bool(true).to_str() == "true"
+    assert Cell.Bool(false).to_str() == "false"
+    assert Cell.Number(19.95).to_str() == "19.95"
+}
+
+test "multi sheet workbook roundtrip empty rows and workbook helpers" {
+    let s1 = Sheet.empty("Summary")
+    s1.push_row([.Text("Metric"), .Text("Value")])
+    s1.push_row([.Text("Total"), .Integer(42)])
+
+    let s2 = Sheet.new("Sparse & Blank", [
+        [.Text("top")],
+        [],
+        [.Empty, .Empty, .Text("Total"), .Bool(true)],
+    ])
+
+    let s3 = Sheet.empty("EmptyTab")
+
+    let wb = Workbook.new([move s1, move s2])
+    wb.push_sheet(move s3)
+    assert wb.sheet_names() == ["Summary", "Sparse & Blank", "EmptyTab"]
+
+    let bytes = write_workbook(wb)?
+    let listed = list_sheets(bytes.view_of())?
+    assert listed == ["Summary", "Sparse & Blank", "EmptyTab"]
+
+    let rt = read_workbook(bytes.view_of())?
+    assert rt.sheets.len() == 3
+    assert rt.sheets[0] == wb.sheets[0]
+    assert rt.sheets[1] == wb.sheets[1]
+    assert rt.sheets[2] == wb.sheets[2]
+    assert rt.sheets[2].is_empty()
+    assert rt.sheets[2].row_count() == 0
+    assert rt.sheets[2].col_count() == 0
+
+    let .Some(found) = rt.sheet("sparse & blank") else { assert false; return }
+    assert found.name == "Sparse & Blank"
+    assert found.cell(1, 0).is_empty()
+    assert found.cell(2, 2) == .Text("Total")
+    assert found.cell(2, 3) == .Bool(true)
+    assert rt.sheet("missing").is_none()
+
+    // Single-sheet targeted read from multi-sheet workbook
+    let only_s2 = read_sheet(bytes.view_of(), "Sparse & Blank")?
+    assert only_s2 == wb.sheets[1]
+}
+
+test "inline strings rich text cdata phonetic runs formulas and iso dates" {
+    let wb_xml = std.bytes.of_str(
+        "<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Features\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+    )
+    let sst_xml = std.bytes.of_str(
+        "<?xml version=\"1.0\"?><sst><si><r><t>hel</t></r><r><t>lo</t></r><rPh><t>ruby</t></rPh></si><si/><si><t><![CDATA[raw &amp; literal]]></t></si></sst>",
+    )
+    let ws_xml = std.bytes.of_str(
+        "<?xml version=\"1.0\"?><worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c><c r=\"C1\" t=\"s\"><v>2</v></c><c r=\"D1\" t=\"s\"><v>99</v></c></row><row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><r><t>in</t></r><r><t>line</t></r><rPh><t>skip</t></rPh></is></c><c r=\"B2\" t=\"str\"><f>CONCAT()</f><v>cached</v></c><c r=\"C2\" t=\"str\"><v/></c><c r=\"D2\"><f>1+2</f><v>3</v></c></row><row r=\"3\"><c r=\"A3\" t=\"b\"><v>TRUE</v></c><c r=\"B3\" t=\"b\"><v>false</v></c><c r=\"C3\" t=\"e\"><v>#DIV/0!</v></c><c r=\"D3\" t=\"d\"><v>2026-12-23</v></c><c r=\"E3\"/></row></sheetData></worksheet>",
+    )
+    // Intentionally omit `xl/_rels/workbook.xml.rels` to verify fallback path `xl/worksheets/sheet1.xml`,
+    // and use ZIP_METHOD_STORE.
+    let bytes = build_zip(
+        [
+            ZipEntry { path: "xl/workbook.xml", data: move wb_xml },
+            ZipEntry { path: "xl/sharedStrings.xml", data: move sst_xml },
+            ZipEntry { path: "xl/worksheets/sheet1.xml", data: move ws_xml },
+        ],
+        ZIP_METHOD_STORE,
+    )?
+
+    let s = read_sheet(bytes.view_of(), "Features")?
+    assert s.row_count() == 3
+    assert s.cell(0, 0) == .Text("hello")
+    assert s.cell(0, 1) == .Text("")
+    assert s.cell(0, 2) == .Text("raw &amp; literal")
+    assert s.cell(0, 3).is_empty()
+
+    assert s.cell(1, 0) == .Text("inline")
+    assert s.cell(1, 1) == .Text("cached")
+    assert s.cell(1, 2) == .Text("")
+    assert s.cell(1, 3) == .Integer(3)
+
+    assert s.cell(2, 0) == .Bool(true)
+    assert s.cell(2, 1) == .Bool(false)
+    assert s.cell(2, 2).is_empty()
+    assert s.cell(2, 3) == .Text("2026-12-23")
+    assert s.cell(2, 4).is_empty()
+}
+
+test "sparse coordinates wide columns out of order rows rels targets and zip comment" {
+    let wb_xml = std.bytes.of_str(
+        "<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sparse\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Wide\" sheetId=\"2\" r:id=\"rId2\"/></sheets></workbook>",
+    )
+    let rels_xml = std.bytes.of_str(
+        "<?xml version=\"1.0\"?><Relationships><Relationship Id=\"rId1\" Target=\"./worksheets\\sheet1.xml\"/><Relationship Id=\"rId2\" Target=\"/xl/worksheets/sheet2.xml\"/></Relationships>",
+    )
+    // Out-of-order rows (r=3 before r=1) and out-of-order cells (C1 before A1)
+    let ws1 = std.bytes.of_str(
+        "<?xml version=\"1.0\"?><worksheet><sheetData><row r=\"3\"><c r=\"B3\"><v>30</v></c></row><row r=\"1\"><c r=\"C1\"><v>2.5</v></c><c r=\"A1\" t=\"inlineStr\"><is><t>first</t></is></c></row></sheetData></worksheet>",
+    )
+    // Wide Excel columns including AA (26) and XFD (16383, Excel's max column)
+    let ws2 = std.bytes.of_str(
+        "<?xml version=\"1.0\"?><worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"AA1\" t=\"inlineStr\"><is><t>col26</t></is></c><c r=\"XFD1\"><v>16383</v></c></row></sheetData></worksheet>",
+    )
+    // Use mixed-case ZIP entry paths to verify case-insensitive member lookup
+    let zip_bytes = build_zip(
+        [
+            ZipEntry { path: "XL/Workbook.XML", data: move wb_xml },
+            ZipEntry { path: "xl/_rels/workbook.xml.rels", data: move rels_xml },
+            ZipEntry { path: "xl/worksheets/sheet1.xml", data: move ws1 },
+            ZipEntry { path: "xl/worksheets/sheet2.xml", data: move ws2 },
+        ],
+        ZIP_METHOD_DEFLATE,
+    )?
+    // Append a trailing ZIP comment and update the EOCD comment_len field to test backwards EOCD scan
+    let comment = b"xlsx-archive-comment"
+    let n = zip_bytes.len()
+    zip_bytes[n - 2] = comment.len().to_u8()
+    zip_bytes[n - 1] = 0u8
+    for i in 0..comment.len() {
+        zip_bytes.push(comment[i])
+    }
+
+    let wb = read_workbook(zip_bytes.view_of())?
+    assert wb.sheets.len() == 2
+
+    let s1 = wb.sheets[0]
+    assert s1.row_count() == 3
+    assert s1.cell(0, 0) == .Text("first")
+    assert s1.cell(0, 1).is_empty()
+    assert s1.cell(0, 2) == .Number(2.5)
+    assert s1.cell(1, 0).is_empty()
+    assert s1.cell(2, 0).is_empty()
+    assert s1.cell(2, 1) == .Integer(30)
+
+    let s2 = wb.sheets[1]
+    assert s2.col_count() == 16384
+    assert s2.cell(0, 0) == .Integer(1)
+    assert s2.cell(0, 26) == .Text("col26")
+    assert s2.cell(0, 1000).is_empty()
+    assert s2.cell(0, 16383) == .Integer(16383)
+}
+
+test "zip64 central directory and extra field decoding" {
+    let wb_xml = std.bytes.of_str(
+        "<?xml version=\"1.0\"?><workbook xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Zip64Sheet\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+    )
+    let ws_xml = std.bytes.of_str(
+        "<?xml version=\"1.0\"?><worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>ok64</t></is></c><c r=\"B1\"><v>64</v></c></row></sheetData></worksheet>",
+    )
+    let z64 = build_zip64_archive([
+        ZipEntry { path: "xl/workbook.xml", data: move wb_xml },
+        ZipEntry { path: "xl/worksheets/sheet1.xml", data: move ws_xml },
+    ])
+
+    let s = read_sheet(z64.view_of(), "Zip64Sheet")?
+    assert s.cell(0, 0) == .Text("ok64")
+    assert s.cell(0, 1) == .Integer(64)
+}
+
+test "namespaced ooxml data descriptor zip and numeric edge cases" {
+    // Namespace-prefixed OOXML (<x:workbook>, <x:worksheet>) + explicit t="n" + numeric edge cases
+    let wb_xml = std.bytes.of_str(
+        "<?xml version=\"1.0\"?><x:workbook xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:rel=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><x:sheets><x:sheet name=\"NS\" sheetId=\"1\" rel:id=\"rId7\"/></x:sheets></x:workbook>",
+    )
+    let rels_xml = std.bytes.of_str(
+        "<?xml version=\"1.0\"?><Relationships><Relationship Id=\"rId7\" Target=\"../xl/worksheets/custom.xml\"/></Relationships>",
+    )
+    let ws_xml = std.bytes.of_str(
+        "<?xml version=\"1.0\"?><x:worksheet xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><x:sheetData><x:row r=\"1\"><x:c r=\"A1\" t=\"n\"><x:v> 42 </x:v></x:c><x:c r=\"B1\" t=\"n\"><x:v>99999999999999999999</x:v></x:c><x:c r=\"C1\"><x:v>not-a-number</x:v></x:c><x:c r=\"D1\"><x:v>-0.0</x:v></x:c></x:row></x:sheetData></x:worksheet>",
+    )
+    let zip_bytes = build_zip(
+        [
+            ZipEntry { path: "xl/workbook.xml", data: move wb_xml },
+            ZipEntry { path: "xl/_rels/workbook.xml.rels", data: move rels_xml },
+            ZipEntry { path: "xl/worksheets/custom.xml", data: move ws_xml },
+        ],
+        ZIP_METHOD_DEFLATE,
+    )?
+    // Simulate a streaming writer data-descriptor local header on entry 0 (bit 3 set, local crc/sizes zeroed)
+    zip_bytes[6] = 0x08u8
+    for i in 14..26 {
+        zip_bytes[i] = 0u8
+    }
+
+    let s = read_sheet(zip_bytes.view_of(), "NS")?
+    assert s.row_count() == 1
+    assert s.cell(0, 0) == .Integer(42)
+    assert s.cell(0, 1) is .Number(_)
+    assert s.cell(0, 2) == .Text("not-a-number")
+    assert s.cell(0, 3) == .Number(0.0)
+}
+
+test "error handling for invalid inputs archives xml and missing sheets" {
+    // Writer input validation
+    assert (try write_workbook(Workbook { sheets: [] })).err() is .Some(.InvalidInput(_))
+    assert (try write_sheet(Sheet.empty(""))).err() is .Some(.InvalidInput(_))
+    assert (try write_sheet(Sheet.empty("bad\x01name"))).err() is .Some(.InvalidInput(_))
+    assert (try write_workbook(Workbook.new([Sheet.empty("Data"), Sheet.empty("data")]))).err() is .Some(.InvalidInput(_))
+
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    assert (try write_sheet(Sheet.new("F", [[.Number(nan)]]))).err() is .Some(.InvalidInput(_))
+    assert (try write_sheet(Sheet.new("F", [[.Number(inf)]]))).err() is .Some(.InvalidInput(_))
+    assert (try write_sheet(Sheet.new("F", [[.Number(-inf)]]))).err() is .Some(.InvalidInput(_))
+
+    // Valid workbook for targeted errors
+    let valid = write_sheet(Sheet.new("Only", [[.Integer(1)]]))?
+    assert (try read_sheet(valid.view_of(), "NoSuchSheet")).err() == .Some(.SheetNotFound("NoSuchSheet"))
+
+    // Corrupt / truncated archives
+    let empty: [u8] = []
+    assert (try list_sheets(empty)).err() is .Some(.InvalidArchive(_))
+    assert (try read_workbook(b"not a zip file at all 1234567890")).err() is .Some(.InvalidArchive(_))
+    let trunc = valid.slice(0, valid.len() / 2)
+    assert (try read_workbook(trunc.view_of())).err() is .Some(.InvalidArchive(_))
+
+    // Bad CRC32 in central directory (corrupt first byte of compressed data)
+    let bad_crc = valid.clone()
+    // Flip a byte inside the first entry's payload (after 30-byte header + 19-byte path "[Content_Types].xml")
+    bad_crc[50] = bad_crc[50] ^ 0xFFu8
+    // Corrupting workbook.xml specifically ensures read_workbook detects bad deflate or CRC32
+    let tiny_wb = std.bytes.of_str("<workbook><sheets><sheet name=\"A\" r:id=\"rId1\"/></sheets></workbook>")
+    let stored = build_zip([ZipEntry { path: "xl/workbook.xml", data: move tiny_wb }], ZIP_METHOD_STORE)?
+    // Local header is 30 + len("xl/workbook.xml") (15) = 45 bytes; flip first payload byte
+    stored[45] = stored[45] ^ 0x01u8
+    assert (try list_sheets(stored.view_of())).err() is .Some(.InvalidArchive(_))
+
+    // Missing xl/workbook.xml
+    let no_wb = build_zip([ZipEntry { path: "hello.txt", data: std.bytes.of_str("hi") }], ZIP_METHOD_STORE)?
+    assert (try list_sheets(no_wb.view_of())).err() is .Some(.InvalidArchive(_))
+
+    // Unsupported compression method (99)
+    let bad_method = build_zip(
+        [ZipEntry { path: "xl/workbook.xml", data: std.bytes.of_str("<workbook/>") }],
+        99u16,
+    )?
+    assert (try list_sheets(bad_method.view_of())).err() is .Some(.InvalidArchive(_))
+
+    // Malformed XML
+    let bad_xml = build_zip(
+        [ZipEntry { path: "xl/workbook.xml", data: std.bytes.of_str("<workbook attr=\"unterminated") }],
+        ZIP_METHOD_STORE,
+    )?
+    assert (try list_sheets(bad_xml.view_of())).err() is .Some(.InvalidXml(_))
+
+    // Out-of-range column (XFE = 16385) and huge sparse row gap
+    let wb_ok = std.bytes.of_str("<workbook><sheets><sheet name=\"Bad\" r:id=\"rId1\"/></sheets></workbook>")
+    let ws_bad_col = std.bytes.of_str("<worksheet><sheetData><row r=\"1\"><c r=\"XFE1\"><v>1</v></c></row></sheetData></worksheet>")
+    let bad_col_zip = build_zip(
+        [
+            ZipEntry { path: "xl/workbook.xml", data: wb_ok.clone() },
+            ZipEntry { path: "xl/worksheets/sheet1.xml", data: move ws_bad_col },
+        ],
+        ZIP_METHOD_STORE,
+    )?
+    assert (try read_workbook(bad_col_zip.view_of())).err() is .Some(.InvalidXml(_))
+
+    let ws_bad_row = std.bytes.of_str("<worksheet><sheetData><row r=\"999999\"><c r=\"A999999\"><v>1</v></c></row></sheetData></worksheet>")
+    let bad_row_zip = build_zip(
+        [
+            ZipEntry { path: "xl/workbook.xml", data: wb_ok.clone() },
+            ZipEntry { path: "xl/worksheets/sheet1.xml", data: move ws_bad_row },
+        ],
+        ZIP_METHOD_STORE,
+    )?
+    assert (try read_workbook(bad_row_zip.view_of())).err() is .Some(.InvalidXml(_))
+
+    // Row index 0, non-numeric row index, overflowing column ref, and missing worksheet part
+    let ws_row0 = std.bytes.of_str("<worksheet><sheetData><row r=\"0\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>")
+    let zip_row0 = build_zip(
+        [
+            ZipEntry { path: "xl/workbook.xml", data: wb_ok.clone() },
+            ZipEntry { path: "xl/worksheets/sheet1.xml", data: move ws_row0 },
+        ],
+        ZIP_METHOD_STORE,
+    )?
+    assert (try read_workbook(zip_row0.view_of())).err() is .Some(.InvalidXml(_))
+
+    let ws_row_abc = std.bytes.of_str("<worksheet><sheetData><row r=\"abc\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>")
+    let zip_row_abc = build_zip(
+        [
+            ZipEntry { path: "xl/workbook.xml", data: wb_ok.clone() },
+            ZipEntry { path: "xl/worksheets/sheet1.xml", data: move ws_row_abc },
+        ],
+        ZIP_METHOD_STORE,
+    )?
+    assert (try read_workbook(zip_row_abc.view_of())).err() is .Some(.InvalidXml(_))
+
+    let ws_col_ovf = std.bytes.of_str("<worksheet><sheetData><row r=\"1\"><c r=\"ZZZZZZ1\"><v>1</v></c></row></sheetData></worksheet>")
+    let zip_col_ovf = build_zip(
+        [
+            ZipEntry { path: "xl/workbook.xml", data: wb_ok.clone() },
+            ZipEntry { path: "xl/worksheets/sheet1.xml", data: move ws_col_ovf },
+        ],
+        ZIP_METHOD_STORE,
+    )?
+    assert (try read_workbook(zip_col_ovf.view_of())).err() is .Some(.InvalidXml(_))
+
+    let zip_missing_ws = build_zip(
+        [ZipEntry { path: "xl/workbook.xml", data: move wb_ok }],
+        ZIP_METHOD_STORE,
+    )?
+    assert (try read_workbook(zip_missing_ws.view_of())).err() is .Some(.InvalidArchive(_))
+
+    // Forged huge uncompressed size in central directory (zip-bomb guard)
+    let forged = build_zip(
+        [ZipEntry { path: "xl/workbook.xml", data: std.bytes.of_str("<workbook/>") }],
+        ZIP_METHOD_DEFLATE,
+    )?
+    // EOCD is last 22 bytes; cd_offset is at EOCD+16; uncomp_size in CD header is at cd_offset+24
+    let eocd_off = forged.len() - 22
+    let cd_off = read_u32_le(forged.view_of(), eocd_off + 16).to_u64()
+    // Set uncomp_size to 0x10000000 (256 MiB > MAX_MEMBER_BYTES)
+    forged[cd_off + 24] = 0x00u8
+    forged[cd_off + 25] = 0x00u8
+    forged[cd_off + 26] = 0x00u8
+    forged[cd_off + 27] = 0x10u8
+    assert (try list_sheets(forged.view_of())).err() is .Some(.InvalidArchive(_))
+
+    // Human-readable Error.message for every variant
+    assert !Error.InvalidArchive("x").message().is_empty()
+    assert !Error.InvalidXml("x").message().is_empty()
+    assert !Error.SheetNotFound("x").message().is_empty()
+    assert !Error.InvalidInput("x").message().is_empty()
+}
+
+// ── Property-Based Tests (`verify.property`) ─────────────────────────────────
+
+test "property column coordinate conversion roundtrip" {
+    verify.property(seed: 202, trials: 300) { mut t =>
+        let col = t.uint_span(0, MAX_EXCEL_COLS - 1)
+        let ref_str = "${format_col_letters(col)}42"
+        match (try parse_cell_col_idx(ref_str)) {
+            .Ok(opt) => opt == .Some(col)
+            .Err(_) => false
+        }
+    }
+}
+
+test "property workbook and sheet roundtrip" {
+    verify.property(seed: 101, trials: 120) { mut t =>
+        let sheet_count = t.uint_span(1, 4)
+        let sheets: Vec<Sheet> = Vec.with_capacity(sheet_count)
+        for si in 0..sheet_count {
+            let name = draw_sheet_name(mut t, si + 1)
+            let row_count = t.uint_span(0, 8)
+            let rows: Vec<Vec<Cell>> = Vec.with_capacity(row_count)
+            for _r in 0..row_count {
+                let col_count = t.uint_span(0, 7)
+                let row: Vec<Cell> = Vec.with_capacity(col_count)
+                for _c in 0..col_count {
+                    row.push(draw_cell(mut t))
+                }
+                rows.push(move row)
+            }
+            sheets.push(Sheet { name: move name, rows: move rows })
+        }
+
+        let wb = Workbook { sheets: move sheets }
+        let .Ok(bytes) = (try write_workbook(wb)) else { return false }
+
+        let .Ok(listed) = (try list_sheets(bytes.view_of())) else { return false }
+        if listed != wb.sheet_names() { return false }
+
+        let .Ok(rt_wb) = (try read_workbook(bytes.view_of())) else { return false }
+        if rt_wb.sheets.len() != wb.sheets.len() { return false }
+        for i in 0..wb.sheets.len() {
+            if !sheets_semantically_equal(wb.sheets[i], rt_wb.sheets[i]) {
+                return false
+            }
+            let .Ok(rt_one) = (try read_sheet(bytes.view_of(), wb.sheets[i].name)) else {
+                return false
+            }
+            if !sheets_semantically_equal(wb.sheets[i], rt_one) {
+                return false
+            }
+        }
+
+        // Also verify `write_sheet` single-sheet helper on sheet 0
+        let .Ok(single_bytes) = (try write_sheet(wb.sheets[0])) else { return false }
+        let .Ok(single_rt) = (try read_sheet(single_bytes.view_of(), wb.sheets[0].name)) else {
+            return false
+        }
+        sheets_semantically_equal(wb.sheets[0], single_rt)
+    }
+}
+
+test "property random and mutated bytes never trap" {
+    let seed_wb = Workbook.new([
+        Sheet.new("Alpha", [
+            [.Text("name"), .Integer(42), .Number(3.5), .Bool(true)],
+            [.Text("A & B"), .Empty, .Number(-0.25), .Bool(false)],
+        ]),
+        Sheet.new("Beta", [[.Text("second")]]),
+    ])
+    let base_bytes = write_workbook(seed_wb)?
+
+    verify.property(seed: 303, trials: 250) { mut t =>
+        // 1. Completely arbitrary random bytes
+        let raw = t.bytes(512)
+        let _ = try list_sheets(raw.view_of())
+        let _ = try read_workbook(raw.view_of())
+        let _ = try read_sheet(raw.view_of(), "Alpha")
+
+        // 2. Mutated / truncated / corrupted copies of a valid `.xlsx` archive
+        let mutated = base_bytes.clone()
+        let edits = t.uint_span(1, 8)
+        for _e in 0..edits {
+            if mutated.is_empty() { break }
+            let op = t.pick(4)
+            if op == 0 {
+                // Flip a random byte
+                let idx = t.pick(mutated.len())
+                mutated[idx] = mutated[idx] ^ t.draw<u8>()
+            } else if op == 1 {
+                // Truncate to a random prefix
+                let cut = t.uint_span(0, mutated.len())
+                mutated = mutated.slice(0, cut)
+            } else if op == 2 {
+                // Zero out a small range
+                let start = t.pick(mutated.len())
+                let span = t.uint_span(1, std.num.min(16, mutated.len() - start))
+                for k in 0..span {
+                    mutated[start + k] = 0u8
+                }
+            } else {
+                // Append garbage tail
+                let extra = t.bytes(32)
+                for k in 0..extra.len() {
+                    mutated.push(extra[k])
+                }
+            }
+        }
+
+        let _ = try list_sheets(mutated.view_of())
+        let _ = try read_workbook(mutated.view_of())
+        let _ = try read_sheet(mutated.view_of(), "Alpha")
+        true
+    }
+}
+
+priv fn mutate_bytes(mut t: std.Tape, src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    out.resize_u8(src.len(), 0u8)
+    if !src.is_empty() {
+        out.copy_from_slice(0, src, 0, src.len())
+    }
+    let edits = t.uint_span(1, 6)
+    for _e in 0..edits {
+        if out.is_empty() { break }
+        let op = t.pick(3)
+        if op == 0 {
+            let idx = t.pick(out.len())
+            out[idx] = t.draw<u8>()
+        } else if op == 1 {
+            let cut = t.uint_span(0, out.len())
+            out = out.slice(0, cut)
+        } else {
+            let idx = t.pick(out.len())
+            out[idx] = out[idx] ^ 0x55u8
+        }
+    }
+    out
+}
+
+test "property mutated ooxml xml parts inside valid zip never trap" {
+    let wb_base = std.bytes.of_str(
+        "<?xml version=\"1.0\"?><workbook xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"S1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+    )
+    let rels_base = std.bytes.of_str(
+        "<?xml version=\"1.0\"?><Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>",
+    )
+    let sst_base = std.bytes.of_str(
+        "<?xml version=\"1.0\"?><sst count=\"2\" uniqueCount=\"2\"><si><t>hello</t></si><si><t>world</t></si></sst>",
+    )
+    let ws_base = std.bytes.of_str(
+        "<?xml version=\"1.0\"?><worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\"><v>42.5</v></c><c r=\"C1\" t=\"b\"><v>1</v></c></row><row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>ok</t></is></c></row></sheetData></worksheet>",
+    )
+
+    verify.property(seed: 404, trials: 200) { mut t =>
+        let target = t.pick(4)
+        let wb = if target == 0 { mutate_bytes(mut t, wb_base.view_of()) } else { wb_base.clone() }
+        let rels = if target == 1 { mutate_bytes(mut t, rels_base.view_of()) } else { rels_base.clone() }
+        let sst = if target == 2 { mutate_bytes(mut t, sst_base.view_of()) } else { sst_base.clone() }
+        let ws = if target == 3 { mutate_bytes(mut t, ws_base.view_of()) } else { ws_base.clone() }
+
+        let .Ok(zip_bytes) = (try build_zip(
+            [
+                ZipEntry { path: "xl/workbook.xml", data: move wb },
+                ZipEntry { path: "xl/_rels/workbook.xml.rels", data: move rels },
+                ZipEntry { path: "xl/sharedStrings.xml", data: move sst },
+                ZipEntry { path: "xl/worksheets/sheet1.xml", data: move ws },
+            ],
+            ZIP_METHOD_STORE,
+        )) else {
+            return false
+        }
+
+        let _ = try list_sheets(zip_bytes.view_of())
+        let _ = try read_workbook(zip_bytes.view_of())
+        let _ = try read_sheet(zip_bytes.view_of(), "S1")
+        true
+    }
+}

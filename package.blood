@@ -1,0 +1,11 @@
+/// `xlsx`: pure-Blood Excel `.xlsx` (OOXML SpreadsheetML) reader and writer.
+/// Zero `unsafe`, zero FFI, `caps: []`.
+Package {
+    name: "xlsx"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "xml", source: .Blood }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

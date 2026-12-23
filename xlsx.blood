@@ -1,0 +1,1016 @@
+namespace xlsx
+
+// ============================================================================
+// Pure-Blood Excel `.xlsx` (OOXML SpreadsheetML) Reader & Writer
+// Zero C/C++ FFI, zero `unsafe`, `caps: []`.
+// ============================================================================
+
+priv const MAX_EXCEL_ROWS: u64 = 1_048_576
+priv const MAX_EXCEL_COLS: u64 = 16_384
+priv const MAX_SPARSE_ROW_PAD: u64 = 65_536
+priv const MAX_SHEET_CELLS: u64 = 4_000_000
+
+// ── Public Data Model ────────────────────────────────────────────────────────
+
+/// Typed error for Excel `.xlsx` archive and OOXML SpreadsheetML parsing or writing.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidArchive(str)
+    InvalidXml(str)
+    SheetNotFound(str)
+    InvalidInput(str)
+}
+
+/// Return a human-readable description of an `xlsx` error.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidArchive(msg) => "invalid xlsx archive: $msg"
+        .InvalidXml(msg) => "invalid xlsx xml: $msg"
+        .SheetNotFound(name) => "xlsx sheet not found: '$name'"
+        .InvalidInput(msg) => "invalid xlsx input: $msg"
+    }
+}
+
+/// Value stored in a single worksheet cell.
+@derive(Eq, Show)
+pub enum Cell {
+    Empty
+    Text(str)
+    Number(f64)
+    Integer(i64)
+    Bool(bool)
+}
+
+/// Return `true` when `c` is `Cell.Empty`.
+pub fn Cell.is_empty(c: Cell) -> bool {
+    c is .Empty
+}
+
+/// Return the text value when `c` is `Cell.Text`.
+pub fn Cell.as_text(c: Cell) -> Option<str> {
+    match c {
+        .Text(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// Return the `i64` value when `c` is `Cell.Integer`.
+pub fn Cell.as_integer(c: Cell) -> Option<i64> {
+    match c {
+        .Integer(i) => .Some(i)
+        _ => .None
+    }
+}
+
+/// Return the `f64` value for numeric cells (`Cell.Number` or widened `Cell.Integer`).
+pub fn Cell.as_number(c: Cell) -> Option<f64> {
+    match c {
+        .Number(f) => .Some(f)
+        .Integer(i) => .Some(i.to_f64())
+        _ => .None
+    }
+}
+
+/// Return the `bool` value when `c` is `Cell.Bool`.
+pub fn Cell.as_bool(c: Cell) -> Option<bool> {
+    match c {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+/// Format a cell value as a plain display string (`""` for `Cell.Empty`).
+pub fn Cell.to_str(c: Cell) -> str {
+    match c {
+        .Empty => ""
+        .Text(s) => s.clone()
+        .Number(f) => std.text.show(f)
+        .Integer(i) => "$i"
+        .Bool(b) => if b { "true" } else { "false" }
+    }
+}
+
+/// A single Excel worksheet with its sheet name and row-major cell grid.
+@derive(Eq, Show)
+pub struct Sheet {
+    pub name: str
+    pub rows: Vec<Vec<Cell>> = []
+}
+
+/// Construct a worksheet with `name` and `rows`.
+pub fn Sheet.new(name: str, move rows: Vec<Vec<Cell>>) -> Sheet {
+    Sheet { name: name.clone(), rows: move rows }
+}
+
+/// Construct an empty worksheet named `name`.
+pub fn Sheet.empty(name: str) -> Sheet {
+    Sheet { name: name.clone(), rows: [] }
+}
+
+/// Return the number of rows in `s`.
+pub fn Sheet.row_count(s: Sheet) -> u64 {
+    s.rows.len()
+}
+
+/// Return the maximum column count across all rows in `s`.
+pub fn Sheet.col_count(s: Sheet) -> u64 {
+    let max_cols: u64 = 0
+    for row in s.rows {
+        if row.len() > max_cols {
+            max_cols = row.len()
+        }
+    }
+    max_cols
+}
+
+/// Return `true` when `s` has no rows.
+pub fn Sheet.is_empty(s: Sheet) -> bool {
+    s.rows.is_empty()
+}
+
+/// Return the cell at 0-based `(row, col)`, or `Cell.Empty` when out of bounds.
+pub fn Sheet.cell(s: Sheet, row: u64, col: u64) -> Cell {
+    if row >= s.rows.len() {
+        return .Empty
+    }
+    if col >= s.rows[row].len() {
+        return .Empty
+    }
+    s.rows[row][col].clone()
+}
+
+/// Append a row of cells to `s`.
+pub fn Sheet.push_row(mut s: Sheet, move row: Vec<Cell>) {
+    s.rows.push(move row)
+}
+
+/// An Excel `.xlsx` workbook containing one or more named worksheets in tab order.
+@derive(Eq, Show)
+pub struct Workbook {
+    pub sheets: Vec<Sheet> = []
+}
+
+/// Construct a workbook from `sheets`.
+pub fn Workbook.new(move sheets: Vec<Sheet>) -> Workbook {
+    Workbook { sheets: move sheets }
+}
+
+/// Return worksheet names in tab order.
+pub fn Workbook.sheet_names(wb: Workbook) -> Vec<str> {
+    [s.name.clone() for s in wb.sheets]
+}
+
+/// Borrow a worksheet by name (exact match first, then ASCII case-insensitive).
+pub fn Workbook.sheet(wb: Workbook, name: str) -> Option<view Sheet> {
+    for i in 0..wb.sheets.len() {
+        if wb.sheets[i].name == name {
+            return wb.sheets.get_view(i)
+        }
+    }
+    let want = ascii_lower(name)
+    for i in 0..wb.sheets.len() {
+        if ascii_lower(wb.sheets[i].name) == want {
+            return wb.sheets.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Append a worksheet to `wb`.
+pub fn Workbook.push_sheet(mut wb: Workbook, move sheet: Sheet) {
+    wb.sheets.push(move sheet)
+}
+
+// ── Public Reader & Writer Entrypoints ───────────────────────────────────────
+
+/// List worksheet names recorded in `xl/workbook.xml` of an Excel `.xlsx` archive.
+pub fn list_sheets(bytes: [u8]) -> Vec<str> fails { Error } {
+    let archive = parse_zip(bytes)?
+    let .Some(wb_bytes) = extract_zip_member(bytes, archive, "xl/workbook.xml")? else {
+        fail .InvalidArchive("missing xl/workbook.xml")
+    }
+    let entries = parse_workbook_sheets(wb_bytes.view_of())?
+    [e.name.clone() for e in entries]
+}
+
+/// Read a single named worksheet from an Excel `.xlsx` archive.
+/// Matches `sheet` exactly first, then ASCII case-insensitively.
+pub fn read_sheet(bytes: [u8], sheet: str) -> Sheet fails { Error } {
+    let archive = parse_zip(bytes)?
+    let .Some(wb_bytes) = extract_zip_member(bytes, archive, "xl/workbook.xml")? else {
+        fail .InvalidArchive("missing xl/workbook.xml")
+    }
+    let entries = parse_workbook_sheets(wb_bytes.view_of())?
+    let chosen_idx = find_sheet_entry(entries.view_of(), sheet) ?? {
+        fail .SheetNotFound(sheet.clone())
+    }
+
+    let rels: Map<str, str> = match extract_zip_member(bytes, archive, "xl/_rels/workbook.xml.rels")? {
+        .Some(rb) => parse_workbook_rels(rb.view_of())?
+        .None => Map.new()
+    }
+    let shared_strings: Vec<str> = match extract_zip_member(bytes, archive, "xl/sharedStrings.xml")? {
+        .Some(sb) => parse_shared_strings(sb.view_of())?
+        .None => []
+    }
+
+    let target = resolve_sheet_path(entries[chosen_idx].rel_id, chosen_idx, rels)
+    let .Some(ws_bytes) = extract_zip_member(bytes, archive, target)? else {
+        fail .InvalidArchive("worksheet '$target' not found in archive")
+    }
+    let rows = parse_worksheet_rows(ws_bytes.view_of(), shared_strings.view_of())?
+    Sheet { name: entries[chosen_idx].name.clone(), rows }
+}
+
+/// Read all worksheets in tab order from an Excel `.xlsx` archive.
+pub fn read_workbook(bytes: [u8]) -> Workbook fails { Error } {
+    let archive = parse_zip(bytes)?
+    let .Some(wb_bytes) = extract_zip_member(bytes, archive, "xl/workbook.xml")? else {
+        fail .InvalidArchive("missing xl/workbook.xml")
+    }
+    let entries = parse_workbook_sheets(wb_bytes.view_of())?
+
+    let rels: Map<str, str> = match extract_zip_member(bytes, archive, "xl/_rels/workbook.xml.rels")? {
+        .Some(rb) => parse_workbook_rels(rb.view_of())?
+        .None => Map.new()
+    }
+    let shared_strings: Vec<str> = match extract_zip_member(bytes, archive, "xl/sharedStrings.xml")? {
+        .Some(sb) => parse_shared_strings(sb.view_of())?
+        .None => []
+    }
+
+    let sheets: Vec<Sheet> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let target = resolve_sheet_path(entries[i].rel_id, i, rels)
+        let .Some(ws_bytes) = extract_zip_member(bytes, archive, target)? else {
+            fail .InvalidArchive("worksheet '$target' not found in archive")
+        }
+        let rows = parse_worksheet_rows(ws_bytes.view_of(), shared_strings.view_of())?
+        sheets.push(Sheet { name: entries[i].name.clone(), rows })
+    }
+    Workbook { sheets }
+}
+
+/// Encode a `Workbook` as a spec-compliant Deflate-compressed OOXML `.xlsx` archive.
+pub fn write_workbook(wb: Workbook) -> Vec<u8> fails { Error } {
+    if wb.sheets.is_empty() {
+        fail .InvalidInput("workbook must contain at least one sheet")
+    }
+
+    let seen_names: Set<str> = Set.new()
+    for sheet in wb.sheets {
+        if sheet.name.is_empty() {
+            fail .InvalidInput("sheet name must not be empty")
+        }
+        if has_invalid_xml_control(sheet.name) {
+            fail .InvalidInput("sheet name contains invalid XML control characters")
+        }
+        let key = ascii_lower(sheet.name)
+        if !seen_names.insert(move key) {
+            fail .InvalidInput("duplicate sheet name: '${sheet.name}'")
+        }
+        if sheet.rows.len() > MAX_EXCEL_ROWS {
+            fail .InvalidInput("sheet '${sheet.name}' exceeds $MAX_EXCEL_ROWS rows")
+        }
+    }
+
+    let ss_list: Vec<str> = []
+    let ss_index: Map<str, u64> = Map.new()
+    let ss_total_refs: u64 = 0
+
+    let sheet_xmls: Vec<Vec<u8>> = Vec.with_capacity(wb.sheets.len())
+    for sheet in wb.sheets {
+        let ws = encode_worksheet_xml(sheet, mut ss_list, mut ss_index, mut ss_total_refs)?
+        sheet_xmls.push(move ws)
+    }
+
+    let sst = encode_shared_strings_xml(ss_list.view_of(), ss_total_refs)
+    let wb_xml = encode_workbook_xml(wb.sheets.view_of())
+    let wb_rels = encode_workbook_rels_xml(wb.sheets.len())
+    let content_types = encode_content_types_xml(wb.sheets.len())
+    let root_rels = std.bytes.of_str(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>",
+    )
+
+    let entries: Vec<ZipEntry> = Vec.with_capacity(5 + sheet_xmls.len())
+    entries.push(ZipEntry { path: "[Content_Types].xml", data: move content_types })
+    entries.push(ZipEntry { path: "_rels/.rels", data: move root_rels })
+    entries.push(ZipEntry { path: "xl/workbook.xml", data: move wb_xml })
+    entries.push(ZipEntry { path: "xl/_rels/workbook.xml.rels", data: move wb_rels })
+    entries.push(ZipEntry { path: "xl/sharedStrings.xml", data: move sst })
+    for i in 0..sheet_xmls.len() {
+        entries.push(ZipEntry {
+            path: "xl/worksheets/sheet${i + 1}.xml"
+            data: sheet_xmls[i].clone()
+        })
+    }
+
+    build_zip(entries, ZIP_METHOD_DEFLATE)?
+}
+
+/// Encode a single `Sheet` as a standalone OOXML `.xlsx` archive.
+pub fn write_sheet(sheet: Sheet) -> Vec<u8> fails { Error } {
+    write_workbook(Workbook { sheets: [sheet.clone()] })?
+}
+
+// ── Internal OOXML Helpers ───────────────────────────────────────────────────
+
+priv struct SheetEntry {
+    name: str
+    rel_id: str
+}
+
+priv fn has_invalid_xml_control(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if c < 0x20u8 && c != '\t' && c != '\n' && c != '\r' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn find_sheet_entry(entries: [SheetEntry], name: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].name == name {
+            return .Some(i)
+        }
+    }
+    let want = ascii_lower(name)
+    for i in 0..entries.len() {
+        if ascii_lower(entries[i].name) == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn resolve_sheet_path(rel_id: str, sheet_idx: u64, rels: Map<str, str>) -> str {
+    if !rel_id.is_empty() {
+        if rels.lookup(rel_id) is .Some(p) {
+            return p
+        }
+    }
+    "xl/worksheets/sheet${sheet_idx + 1}.xml"
+}
+
+priv fn normalize_ooxml_target(target: str) -> str {
+    let t = target.trim()
+    let b: [u8] = t
+    let norm = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '\\' { norm.push_byte('/') } else { norm.push_byte(c) }
+    }
+    let s = norm.to_str() ?? t
+    if s.starts_with("/") {
+        let v: view str = s[1..]
+        return v.to_owned()
+    }
+    if s.starts_with("../") {
+        let v: view str = s[3..]
+        return v.to_owned()
+    }
+    if s.starts_with("./") {
+        let v: view str = s[2..]
+        let sub = v.to_owned()
+        return if sub.starts_with("xl/") { sub } else { "xl/$sub" }
+    }
+    if s.starts_with("xl/") {
+        return s
+    }
+    "xl/$s"
+}
+
+priv fn parse_workbook_sheets(xml_bytes: [u8]) -> Vec<SheetEntry> fails { Error } {
+    let sc = xml.Scanner.new()
+    sc.push(xml_bytes)
+    sc.finish()
+    let sheets: Vec<SheetEntry> = []
+    loop {
+        let step = try { sc.next()? } catch {
+            e => fail .InvalidXml("workbook.xml parse error: ${std.text.show(e)}")
+        }
+        match step {
+            .Eof | .NeedMore => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                if token.kind is .StartTag || token.kind is .EmptyTag {
+                    let tag = ascii_lower(std.text.from_utf8_lossy(token.local(buf)))
+                    if tag == "sheet" {
+                        let name = match token.attr(buf, "name") {
+                            .Some(a) => a.value(buf)
+                            .None => ""
+                        }
+                        let rid = match token.attr_qualified(buf, "r:id") {
+                            .Some(a) => a.value(buf)
+                            .None => match token.attr(buf, "id") {
+                                .Some(a) => a.value(buf)
+                                .None => ""
+                            }
+                        }
+                        if !name.is_empty() {
+                            sheets.push(SheetEntry { name: move name, rel_id: move rid })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sheets
+}
+
+priv fn parse_workbook_rels(xml_bytes: [u8]) -> Map<str, str> fails { Error } {
+    let sc = xml.Scanner.new()
+    sc.push(xml_bytes)
+    sc.finish()
+    let rels: Map<str, str> = Map.new()
+    loop {
+        let step = try { sc.next()? } catch {
+            e => fail .InvalidXml("workbook.xml.rels parse error: ${std.text.show(e)}")
+        }
+        match step {
+            .Eof | .NeedMore => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                if token.kind is .StartTag || token.kind is .EmptyTag {
+                    let tag = ascii_lower(std.text.from_utf8_lossy(token.local(buf)))
+                    if tag == "relationship" {
+                        let id = match token.attr(buf, "Id") {
+                            .Some(a) => a.value(buf)
+                            .None => match token.attr(buf, "id") {
+                                .Some(a) => a.value(buf)
+                                .None => ""
+                            }
+                        }
+                        let target = match token.attr(buf, "Target") {
+                            .Some(a) => a.value(buf)
+                            .None => match token.attr(buf, "target") {
+                                .Some(a) => a.value(buf)
+                                .None => ""
+                            }
+                        }
+                        if !id.is_empty() && !target.is_empty() {
+                            rels.insert(move id, normalize_ooxml_target(target))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rels
+}
+
+priv fn parse_shared_strings(xml_bytes: [u8]) -> Vec<str> fails { Error } {
+    let sc = xml.Scanner.new()
+    sc.push(xml_bytes)
+    sc.finish()
+    let strings: Vec<str> = []
+    let in_si = false
+    let in_t = false
+    let in_phonetic = false
+    let cur_buf = std.bytes.Bytes.new()
+    loop {
+        let step = try { sc.next()? } catch {
+            e => fail .InvalidXml("sharedStrings.xml parse error: ${std.text.show(e)}")
+        }
+        match step {
+            .Eof | .NeedMore => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let tag = ascii_lower(std.text.from_utf8_lossy(token.local(buf)))
+                        if tag == "si" {
+                            in_si = true
+                            in_t = false
+                            in_phonetic = false
+                            cur_buf.clear()
+                        } else if tag == "rph" {
+                            in_phonetic = true
+                        } else if tag == "t" && in_si && !in_phonetic {
+                            in_t = true
+                        }
+                    }
+                    .EmptyTag => {
+                        let tag = ascii_lower(std.text.from_utf8_lossy(token.local(buf)))
+                        if tag == "si" {
+                            strings.push("")
+                        }
+                    }
+                    .Text => {
+                        if in_t && in_si && !in_phonetic {
+                            cur_buf.push_str(xml.decode(token.content(buf)))
+                        }
+                    }
+                    .Cdata => {
+                        if in_t && in_si && !in_phonetic {
+                            cur_buf.push_str(std.text.from_utf8_lossy(token.content(buf)))
+                        }
+                    }
+                    .EndTag => {
+                        let tag = ascii_lower(std.text.from_utf8_lossy(token.local(buf)))
+                        if tag == "t" {
+                            in_t = false
+                        } else if tag == "rph" {
+                            in_phonetic = false
+                        } else if tag == "si" && in_si {
+                            strings.push(cur_buf.to_str() ?? "")
+                            cur_buf.clear()
+                            in_si = false
+                            in_t = false
+                            in_phonetic = false
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    strings
+}
+
+/// Convert an Excel cell coordinate like `"A1"` or `"AA10"` into a 0-based column index (`A=0, AA=26`).
+priv fn parse_cell_col_idx(cell_ref: str) -> Option<u64> fails { Error } {
+    let b: [u8] = cell_ref
+    let col: u64 = 0
+    let seen_letter = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' {
+            col = col * 26 + (c - 'A').to_u64() + 1
+            seen_letter = true
+        } else if c >= 'a' && c <= 'z' {
+            col = col * 26 + (c - 'a').to_u64() + 1
+            seen_letter = true
+        } else {
+            break
+        }
+        if col > MAX_EXCEL_COLS {
+            fail .InvalidXml("cell reference '$cell_ref' exceeds $MAX_EXCEL_COLS columns")
+        }
+    }
+    if !seen_letter || col == 0 {
+        return .None
+    }
+    .Some(col - 1)
+}
+
+/// Convert a 0-based column index into an Excel column label (`0 -> "A"`, `26 -> "AA"`).
+priv fn format_col_letters(col_idx: u64) -> str {
+    let rev: Vec<u8> = []
+    let n = col_idx + 1
+    while n > 0 {
+        let rem = (n - 1) % 26
+        rev.push('A' + rem.to_u8())
+        n = (n - 1) / 26
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    loop (i: u64 = rev.len()) {
+        if i == 0 { break }
+        let idx = i - 1
+        out.push_byte(rev[idx])
+        continue(idx)
+    }
+    out.to_str() ?? "A"
+}
+
+priv fn has_float_syntax(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '.' || c == 'e' || c == 'E' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_numeric_cell(raw: str) -> Cell {
+    let t = raw.trim()
+    if t.is_empty() { return .Empty }
+    if !has_float_syntax(t) {
+        if (try std.num.parse_i64(t)).ok() is .Some(iv) {
+            return .Integer(iv)
+        }
+    }
+    if (try std.num.parse_f64(t)).ok() is .Some(fv) {
+        if std.f64.is_finite(fv) {
+            return .Number(fv)
+        }
+    }
+    .Text(t)
+}
+
+priv fn format_number_xml(f: f64) -> str fails { Error } {
+    if !std.f64.is_finite(f) {
+        fail .InvalidInput("cannot encode non-finite float in xlsx cell")
+    }
+    let s = std.text.show(f)
+    if has_float_syntax(s) {
+        s
+    } else {
+        "${s}.0"
+    }
+}
+
+priv fn put_cell(
+    mut row: Vec<Cell>,
+    col: u64,
+    move val: Cell,
+    mut total_cells: u64,
+) fails { Error } {
+    if col >= MAX_EXCEL_COLS {
+        fail .InvalidXml("cell column index $col exceeds $MAX_EXCEL_COLS")
+    }
+    if col >= row.len() {
+        let add = col + 1 - row.len()
+        if add > MAX_SHEET_CELLS || total_cells + add > MAX_SHEET_CELLS {
+            fail .InvalidXml("worksheet exceeds $MAX_SHEET_CELLS cells")
+        }
+        total_cells += add
+        row.reserve(add)
+        for _k in 0..add {
+            row.push(.Empty)
+        }
+    }
+    row[col] = move val
+}
+
+priv fn resolve_row_index(
+    mut rows: Vec<Vec<Cell>>,
+    row_attr_opt: Option<str>,
+    mut padded_rows: u64,
+) -> u64 fails { Error } {
+    let target_idx = match row_attr_opt {
+        .None => rows.len()
+        .Some(r_str) => {
+            let t = r_str.trim()
+            if t.is_empty() {
+                rows.len()
+            } else {
+                let .Some(r_num) = (try std.num.parse_u64(t)).ok() else {
+                    fail .InvalidXml("invalid worksheet row index '$r_str'")
+                }
+                if r_num == 0 || r_num > MAX_EXCEL_ROWS {
+                    fail .InvalidXml("worksheet row index $r_num out of range 1..=$MAX_EXCEL_ROWS")
+                }
+                r_num - 1
+            }
+        }
+    }
+    if target_idx >= MAX_EXCEL_ROWS {
+        fail .InvalidXml("worksheet exceeds $MAX_EXCEL_ROWS rows")
+    }
+    if target_idx > rows.len() {
+        let gap = target_idx - rows.len()
+        if gap > MAX_SPARSE_ROW_PAD || padded_rows + gap > MAX_SPARSE_ROW_PAD {
+            fail .InvalidXml("worksheet sparse row gap exceeds $MAX_SPARSE_ROW_PAD empty rows")
+        }
+        padded_rows += gap
+        rows.reserve(gap)
+        for _g in 0..gap {
+            rows.push([])
+        }
+    }
+    target_idx
+}
+
+priv fn parse_worksheet_rows(
+    xml_bytes: [u8],
+    shared_strings: [str],
+) -> Vec<Vec<Cell>> fails { Error } {
+    let sc = xml.Scanner.new()
+    sc.push(xml_bytes)
+    sc.finish()
+
+    let rows: Vec<Vec<Cell>> = []
+    let total_cells: u64 = 0
+    let padded_rows: u64 = 0
+
+    let in_row = false
+    let cur_row_idx: u64 = 0
+    let cur_row: Vec<Cell> = []
+    let next_col: u64 = 0
+
+    let in_cell = false
+    let cur_col: u64 = 0
+    let cur_type = ""
+    let in_v = false
+    let in_is = false
+    let in_t = false
+    let in_phonetic = false
+    let val_buf = std.bytes.Bytes.new()
+    let has_val = false
+
+    loop {
+        let step = try { sc.next()? } catch {
+            e => fail .InvalidXml("worksheet xml parse error: ${std.text.show(e)}")
+        }
+        match step {
+            .Eof | .NeedMore => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let tag = ascii_lower(std.text.from_utf8_lossy(token.local(buf)))
+                        if tag == "row" {
+                            let r_attr: Option<str> = match token.attr(buf, "r") {
+                                .Some(a) => .Some(a.value(buf))
+                                .None => .None
+                            }
+                            cur_row_idx = resolve_row_index(mut rows, r_attr, mut padded_rows)?
+                            in_row = true
+                            cur_row = []
+                            next_col = 0
+                        } else if tag == "c" && in_row {
+                            in_cell = true
+                            cur_col = match token.attr(buf, "r") {
+                                .Some(a) => parse_cell_col_idx(a.value(buf))? ?? next_col
+                                .None => next_col
+                            }
+                            if cur_col >= MAX_EXCEL_COLS {
+                                fail .InvalidXml("cell column index $cur_col exceeds $MAX_EXCEL_COLS")
+                            }
+                            next_col = cur_col + 1
+                            cur_type = match token.attr(buf, "t") {
+                                .Some(a) => a.value(buf)
+                                .None => "n"
+                            }
+                            val_buf.clear()
+                            has_val = false
+                            in_v = false
+                            in_is = false
+                            in_t = false
+                            in_phonetic = false
+                        } else if tag == "v" && in_cell {
+                            in_v = true
+                            has_val = true
+                        } else if tag == "is" && in_cell {
+                            in_is = true
+                            in_phonetic = false
+                        } else if tag == "rph" && in_cell && in_is {
+                            in_phonetic = true
+                        } else if tag == "t" && in_cell && in_is && !in_phonetic {
+                            in_t = true
+                            has_val = true
+                        }
+                    }
+                    .EmptyTag => {
+                        let tag = ascii_lower(std.text.from_utf8_lossy(token.local(buf)))
+                        if tag == "row" {
+                            let r_attr: Option<str> = match token.attr(buf, "r") {
+                                .Some(a) => .Some(a.value(buf))
+                                .None => .None
+                            }
+                            let idx = resolve_row_index(mut rows, r_attr, mut padded_rows)?
+                            if idx == rows.len() {
+                                rows.push([])
+                            }
+                        } else if tag == "c" && in_row {
+                            let cidx = match token.attr(buf, "r") {
+                                .Some(a) => parse_cell_col_idx(a.value(buf))? ?? next_col
+                                .None => next_col
+                            }
+                            if cidx >= MAX_EXCEL_COLS {
+                                fail .InvalidXml("cell column index $cidx exceeds $MAX_EXCEL_COLS")
+                            }
+                            next_col = cidx + 1
+                            put_cell(mut cur_row, cidx, .Empty, mut total_cells)?
+                        } else if tag == "v" && in_cell {
+                            has_val = true
+                        } else if tag == "t" && in_cell && in_is && !in_phonetic {
+                            has_val = true
+                        }
+                    }
+                    .Text => {
+                        if in_cell && (in_v || (in_is && in_t && !in_phonetic)) {
+                            val_buf.push_str(xml.decode(token.content(buf)))
+                        }
+                    }
+                    .Cdata => {
+                        if in_cell && (in_v || (in_is && in_t && !in_phonetic)) {
+                            val_buf.push_str(std.text.from_utf8_lossy(token.content(buf)))
+                        }
+                    }
+                    .EndTag => {
+                        let tag = ascii_lower(std.text.from_utf8_lossy(token.local(buf)))
+                        if tag == "v" {
+                            in_v = false
+                        } else if tag == "t" {
+                            in_t = false
+                        } else if tag == "rph" {
+                            in_phonetic = false
+                        } else if tag == "is" {
+                            in_is = false
+                            in_phonetic = false
+                        } else if tag == "c" && in_cell {
+                            let raw = val_buf.to_str() ?? ""
+                            let cell_val: Cell = if !has_val {
+                                .Empty
+                            } else if cur_type == "s" {
+                                if (try std.num.parse_u64(raw.trim())).ok() is .Some(si) {
+                                    if si < shared_strings.len() {
+                                        .Text(shared_strings[si].clone())
+                                    } else {
+                                        .Empty
+                                    }
+                                } else {
+                                    .Empty
+                                }
+                            } else if cur_type == "inlineStr" || cur_type == "str" || cur_type == "d" {
+                                .Text(move raw)
+                            } else if cur_type == "b" {
+                                let low = ascii_lower(raw.trim())
+                                if low == "1" || low == "true" {
+                                    .Bool(true)
+                                } else if low == "0" || low == "false" {
+                                    .Bool(false)
+                                } else {
+                                    .Empty
+                                }
+                            } else if cur_type == "e" {
+                                .Empty
+                            } else {
+                                parse_numeric_cell(raw)
+                            }
+                            put_cell(mut cur_row, cur_col, move cell_val, mut total_cells)?
+                            in_cell = false
+                            in_v = false
+                            in_is = false
+                            in_t = false
+                            in_phonetic = false
+                            val_buf.clear()
+                        } else if tag == "row" && in_row {
+                            if cur_row_idx == rows.len() {
+                                rows.push(move cur_row)
+                            } else if cur_row_idx < rows.len() {
+                                rows[cur_row_idx] = move cur_row
+                            }
+                            cur_row = []
+                            in_row = false
+                            in_cell = false
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    rows
+}
+
+priv fn intern_shared_string(
+    mut ss_list: Vec<str>,
+    mut ss_index: Map<str, u64>,
+    mut ss_total_refs: u64,
+    s: str,
+) -> u64 {
+    ss_total_refs += 1
+    if ss_index.lookup(s) is .Some(idx) {
+        return idx
+    }
+    let idx = ss_list.len()
+    ss_index.insert(s.clone(), idx)
+    ss_list.push(s.clone())
+    idx
+}
+
+priv fn needs_xml_space_preserve(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return false }
+    let first = b[0]
+    let last = b[b.len() - 1]
+    first == ' ' || first == '\t' || first == '\n' || first == '\r'
+        || last == ' ' || last == '\t' || last == '\n' || last == '\r'
+}
+
+priv fn encode_worksheet_xml(
+    sheet: Sheet,
+    mut ss_list: Vec<str>,
+    mut ss_index: Map<str, u64>,
+    mut ss_total_refs: u64,
+) -> Vec<u8> fails { Error } {
+    let ws = std.bytes.Bytes.new()
+    ws.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
+    ws.push_str("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">")
+    ws.push_str("<sheetData>")
+
+    for r in 0..sheet.rows.len() {
+        let row = sheet.rows[r]
+        if row.len() > MAX_EXCEL_COLS {
+            fail .InvalidInput("sheet '${sheet.name}' row ${r + 1} exceeds $MAX_EXCEL_COLS columns")
+        }
+        let excel_row = r + 1
+        let has_non_empty = for c in 0..row.len() {
+            if !(row[c] is .Empty) { break true }
+        } else {
+            false
+        }
+        if !has_non_empty {
+            ws.push_str("<row r=\"$excel_row\"/>")
+            continue
+        }
+        ws.push_str("<row r=\"$excel_row\">")
+        for c in 0..row.len() {
+            let cell = row[c]
+            if cell is .Empty { continue }
+            let col_lbl = format_col_letters(c)
+            match cell {
+                .Empty => {}
+                .Bool(b) => {
+                    let bv = if b { "1" } else { "0" }
+                    ws.push_str("<c r=\"${col_lbl}${excel_row}\" t=\"b\"><v>$bv</v></c>")
+                }
+                .Integer(x) => {
+                    ws.push_str("<c r=\"${col_lbl}${excel_row}\"><v>$x</v></c>")
+                }
+                .Number(f) => {
+                    let fs = format_number_xml(f)?
+                    ws.push_str("<c r=\"${col_lbl}${excel_row}\"><v>$fs</v></c>")
+                }
+                .Text(s) => {
+                    let sid = intern_shared_string(mut ss_list, mut ss_index, mut ss_total_refs, s)
+                    ws.push_str("<c r=\"${col_lbl}${excel_row}\" t=\"s\"><v>$sid</v></c>")
+                }
+            }
+        }
+        ws.push_str("</row>")
+    }
+
+    ws.push_str("</sheetData></worksheet>")
+    std.bytes.Bytes.into_vec(move ws)
+}
+
+priv fn encode_shared_strings_xml(ss_list: [str], total_refs: u64) -> Vec<u8> {
+    let sst = std.bytes.Bytes.new()
+    sst.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
+    sst.push_str("<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"$total_refs\" uniqueCount=\"${ss_list.len()}\">")
+    for s in ss_list {
+        if needs_xml_space_preserve(s) {
+            sst.push_str("<si><t xml:space=\"preserve\">")
+        } else {
+            sst.push_str("<si><t>")
+        }
+        xml.escape_text(mut sst, s)
+        sst.push_str("</t></si>")
+    }
+    sst.push_str("</sst>")
+    std.bytes.Bytes.into_vec(move sst)
+}
+
+priv fn encode_workbook_xml(sheets: [Sheet]) -> Vec<u8> {
+    let wb = std.bytes.Bytes.new()
+    wb.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
+    wb.push_str("<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">")
+    wb.push_str("<sheets>")
+    for i in 0..sheets.len() {
+        let sid = i + 1
+        wb.push_str("<sheet name=\"")
+        xml.escape_attr(mut wb, sheets[i].name)
+        wb.push_str("\" sheetId=\"$sid\" r:id=\"rId$sid\"/>")
+    }
+    wb.push_str("</sheets></workbook>")
+    std.bytes.Bytes.into_vec(move wb)
+}
+
+priv fn encode_workbook_rels_xml(sheet_count: u64) -> Vec<u8> {
+    let rels = std.bytes.Bytes.new()
+    rels.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
+    rels.push_str("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")
+    for i in 0..sheet_count {
+        let sid = i + 1
+        rels.push_str("<Relationship Id=\"rId$sid\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet$sid.xml\"/>")
+    }
+    let ss_rid = sheet_count + 1
+    rels.push_str("<Relationship Id=\"rId$ss_rid\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>")
+    rels.push_str("</Relationships>")
+    std.bytes.Bytes.into_vec(move rels)
+}
+
+priv fn encode_content_types_xml(sheet_count: u64) -> Vec<u8> {
+    let ct = std.bytes.Bytes.new()
+    ct.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
+    ct.push_str("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">")
+    ct.push_str("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>")
+    ct.push_str("<Default Extension=\"xml\" ContentType=\"application/xml\"/>")
+    ct.push_str("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>")
+    for i in 0..sheet_count {
+        let sid = i + 1
+        ct.push_str("<Override PartName=\"/xl/worksheets/sheet$sid.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
+    }
+    ct.push_str("<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>")
+    ct.push_str("</Types>")
+    std.bytes.Bytes.into_vec(move ct)
+}
