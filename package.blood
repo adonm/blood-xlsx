@@ -6,6 +6,7 @@ Package {
     caps: []
     deps: [
         Dep { name: "xml", source: .Blood }
+        Dep { name: "zip", source: .Blood }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

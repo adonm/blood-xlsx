@@ -2,15 +2,15 @@
 
 Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero FFI) **Excel `.xlsx` (OOXML SpreadsheetML)** workbook and worksheet reader and writer in memory.
 
-Built solely on Blood's standard library (`std.compress.deflate`, `std.hash.crc32`) and first-party streaming `xml` (`caps: []`) scanner, with zero `unsafe` code and zero native dependencies.
+Built solely on Blood's standard library and first-party `zip` and streaming `xml` (`caps: []`) packages, with zero `unsafe` code and zero native dependencies.
 
 ## Features
 
 - **Spec-compliant OOXML reader** — parses `xl/workbook.xml`, `xl/_rels/workbook.xml.rels`, `xl/sharedStrings.xml`, and `xl/worksheets/*.xml` across single- and multi-sheet workbooks, including rich text runs (`<r><t>`), phonetic run filtering (`<rPh>`), inline strings (`t="inlineStr"`), cached formula values (`t="str"` / numeric `<f>+<v>`), CDATA sections, ISO date cells (`t="d"`), booleans (`t="b"`), sparse cell/row coordinates up to `XFD` (16,384 columns), out-of-order rows/cells, and namespace-prefixed SpreadsheetML.
 - **Multi-sheet Deflate writer** — emits valid Deflate-compressed `.xlsx` archives (`[Content_Types].xml`, `_rels/.rels`, `xl/workbook.xml`, `xl/_rels/workbook.xml.rels`, deduplicated `xl/sharedStrings.xml` with `xml:space="preserve"` and entity escaping, and `xl/worksheets/sheetN.xml`).
-- **Built-in ZIP32 & ZIP64 framing** — reads Store and Deflate ZIP entries (including ZIP64 extended headers, trailing comments, streaming data-descriptor local headers, and case-insensitive member paths) with IEEE CRC32 and exact uncompressed length verification.
+- **ZIP32 & ZIP64 container support** — powered by Blood's first-party `zip` package, reading Store and Deflate ZIP entries (including ZIP64 extended headers, trailing comments, streaming data-descriptor headers, and case-insensitive member paths) with IEEE CRC32 and exact uncompressed length verification.
 - **Safe & bounded** — enforces strict limits on ZIP entry count, decompressed member size (64 MiB), Excel grid dimensions (1,048,576 rows × 16,384 columns), sparse row padding, and worksheet cell count; returns typed `xlsx.Error` values instead of trapping on corrupt or adversarial inputs.
-- **Pure Blood** — `caps: []`, single `.Blood` dependency (`xml`), no `unsafe`, no FFI.
+- **Pure Blood** — `caps: []`, first-party `.Blood` dependencies (`xml`, `zip`), no `unsafe`, no FFI.
 
 ## Installation
 

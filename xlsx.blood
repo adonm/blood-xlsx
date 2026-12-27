@@ -185,8 +185,8 @@ pub fn Workbook.push_sheet(mut wb: Workbook, move sheet: Sheet) {
 
 /// List worksheet names recorded in `xl/workbook.xml` of an Excel `.xlsx` archive.
 pub fn list_sheets(bytes: [u8]) -> Vec<str> fails { Error } {
-    let archive = parse_zip(bytes)?
-    let .Some(wb_bytes) = extract_zip_member(bytes, archive, "xl/workbook.xml")? else {
+    let archive = open_zip(bytes)?
+    let .Some(wb_bytes) = read_zip_member(archive, "xl/workbook.xml")? else {
         fail .InvalidArchive("missing xl/workbook.xml")
     }
     let entries = parse_workbook_sheets(wb_bytes.view_of())?
@@ -196,8 +196,8 @@ pub fn list_sheets(bytes: [u8]) -> Vec<str> fails { Error } {
 /// Read a single named worksheet from an Excel `.xlsx` archive.
 /// Matches `sheet` exactly first, then ASCII case-insensitively.
 pub fn read_sheet(bytes: [u8], sheet: str) -> Sheet fails { Error } {
-    let archive = parse_zip(bytes)?
-    let .Some(wb_bytes) = extract_zip_member(bytes, archive, "xl/workbook.xml")? else {
+    let archive = open_zip(bytes)?
+    let .Some(wb_bytes) = read_zip_member(archive, "xl/workbook.xml")? else {
         fail .InvalidArchive("missing xl/workbook.xml")
     }
     let entries = parse_workbook_sheets(wb_bytes.view_of())?
@@ -205,17 +205,17 @@ pub fn read_sheet(bytes: [u8], sheet: str) -> Sheet fails { Error } {
         fail .SheetNotFound(sheet.clone())
     }
 
-    let rels: Map<str, str> = match extract_zip_member(bytes, archive, "xl/_rels/workbook.xml.rels")? {
+    let rels: Map<str, str> = match read_zip_member(archive, "xl/_rels/workbook.xml.rels")? {
         .Some(rb) => parse_workbook_rels(rb.view_of())?
         .None => Map.new()
     }
-    let shared_strings: Vec<str> = match extract_zip_member(bytes, archive, "xl/sharedStrings.xml")? {
+    let shared_strings: Vec<str> = match read_zip_member(archive, "xl/sharedStrings.xml")? {
         .Some(sb) => parse_shared_strings(sb.view_of())?
         .None => []
     }
 
     let target = resolve_sheet_path(entries[chosen_idx].rel_id, chosen_idx, rels)
-    let .Some(ws_bytes) = extract_zip_member(bytes, archive, target)? else {
+    let .Some(ws_bytes) = read_zip_member(archive, target)? else {
         fail .InvalidArchive("worksheet '$target' not found in archive")
     }
     let rows = parse_worksheet_rows(ws_bytes.view_of(), shared_strings.view_of())?
@@ -224,17 +224,17 @@ pub fn read_sheet(bytes: [u8], sheet: str) -> Sheet fails { Error } {
 
 /// Read all worksheets in tab order from an Excel `.xlsx` archive.
 pub fn read_workbook(bytes: [u8]) -> Workbook fails { Error } {
-    let archive = parse_zip(bytes)?
-    let .Some(wb_bytes) = extract_zip_member(bytes, archive, "xl/workbook.xml")? else {
+    let archive = open_zip(bytes)?
+    let .Some(wb_bytes) = read_zip_member(archive, "xl/workbook.xml")? else {
         fail .InvalidArchive("missing xl/workbook.xml")
     }
     let entries = parse_workbook_sheets(wb_bytes.view_of())?
 
-    let rels: Map<str, str> = match extract_zip_member(bytes, archive, "xl/_rels/workbook.xml.rels")? {
+    let rels: Map<str, str> = match read_zip_member(archive, "xl/_rels/workbook.xml.rels")? {
         .Some(rb) => parse_workbook_rels(rb.view_of())?
         .None => Map.new()
     }
-    let shared_strings: Vec<str> = match extract_zip_member(bytes, archive, "xl/sharedStrings.xml")? {
+    let shared_strings: Vec<str> = match read_zip_member(archive, "xl/sharedStrings.xml")? {
         .Some(sb) => parse_shared_strings(sb.view_of())?
         .None => []
     }
@@ -242,7 +242,7 @@ pub fn read_workbook(bytes: [u8]) -> Workbook fails { Error } {
     let sheets: Vec<Sheet> = Vec.with_capacity(entries.len())
     for i in 0..entries.len() {
         let target = resolve_sheet_path(entries[i].rel_id, i, rels)
-        let .Some(ws_bytes) = extract_zip_member(bytes, archive, target)? else {
+        let .Some(ws_bytes) = read_zip_member(archive, target)? else {
             fail .InvalidArchive("worksheet '$target' not found in archive")
         }
         let rows = parse_worksheet_rows(ws_bytes.view_of(), shared_strings.view_of())?
@@ -292,25 +292,80 @@ pub fn write_workbook(wb: Workbook) -> Vec<u8> fails { Error } {
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>",
     )
 
-    let entries: Vec<ZipEntry> = Vec.with_capacity(5 + sheet_xmls.len())
-    entries.push(ZipEntry { path: "[Content_Types].xml", data: move content_types })
-    entries.push(ZipEntry { path: "_rels/.rels", data: move root_rels })
-    entries.push(ZipEntry { path: "xl/workbook.xml", data: move wb_xml })
-    entries.push(ZipEntry { path: "xl/_rels/workbook.xml.rels", data: move wb_rels })
-    entries.push(ZipEntry { path: "xl/sharedStrings.xml", data: move sst })
+    let archive = zip.Archive.new()
+    put_zip_member(mut archive, "[Content_Types].xml", content_types.view_of())?
+    put_zip_member(mut archive, "_rels/.rels", root_rels.view_of())?
+    put_zip_member(mut archive, "xl/workbook.xml", wb_xml.view_of())?
+    put_zip_member(mut archive, "xl/_rels/workbook.xml.rels", wb_rels.view_of())?
+    put_zip_member(mut archive, "xl/sharedStrings.xml", sst.view_of())?
     for i in 0..sheet_xmls.len() {
-        entries.push(ZipEntry {
-            path: "xl/worksheets/sheet${i + 1}.xml"
-            data: sheet_xmls[i].clone()
-        })
+        put_zip_member(mut archive, "xl/worksheets/sheet${i + 1}.xml", sheet_xmls[i].view_of())?
     }
 
-    build_zip(entries, ZIP_METHOD_DEFLATE)?
+    zip.Archive.to_bytes(archive)
 }
 
 /// Encode a single `Sheet` as a standalone OOXML `.xlsx` archive.
 pub fn write_sheet(sheet: Sheet) -> Vec<u8> fails { Error } {
     write_workbook(Workbook { sheets: [sheet.clone()] })?
+}
+
+// ── Internal ZIP Helpers ─────────────────────────────────────────────────────
+
+priv fn open_zip(bytes: [u8]) -> zip.Archive fails { Error } {
+    try { zip.Archive.from_bytes(bytes)? } catch {
+        e => fail .InvalidArchive("ZIP archive error: ${std.text.show(e)}")
+    }
+}
+
+priv fn normalize_zip_path(s: str) -> str {
+    let b: [u8] = s
+    let start: u64 = 0
+    while start < b.len() && (b[start] == '/' || b[start] == '\\') {
+        start += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len() - start)
+    for i in start..b.len() {
+        let c = b[i]
+        if c == '\\' { out.push_byte('/') } else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_zip_member_index(archive: zip.Archive, target: str) -> Option<u64> {
+    if archive.find(target) is .Some(idx) {
+        return .Some(idx)
+    }
+    let clean = normalize_zip_path(target)
+    if clean != target {
+        if archive.find(clean) is .Some(idx) {
+            return .Some(idx)
+        }
+    }
+    let want = ascii_lower(clean)
+    let entries = archive.entries()
+    for i in 0..entries.len() {
+        if ascii_lower(normalize_zip_path(entries[i].path)) == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_zip_member(archive: zip.Archive, member_path: str) -> Option<Vec<u8>> fails { Error } {
+    let .Some(idx) = find_zip_member_index(archive, member_path) else {
+        return .None
+    }
+    let raw = try { archive.bytes_at(idx, zip.Options.default())? } catch {
+        e => fail .InvalidArchive("ZIP entry '$member_path' error: ${std.text.show(e)}")
+    }
+    .Some(move raw)
+}
+
+priv fn put_zip_member(mut archive: zip.Archive, path: str, data: [u8]) fails { Error } {
+    try { archive.put(path, data, .Deflated)? } catch {
+        e => fail .InvalidInput("ZIP entry '$path' error: ${std.text.show(e)}")
+    }
 }
 
 // ── Internal OOXML Helpers ───────────────────────────────────────────────────
