@@ -1,5 +1,7 @@
 # blood-xlsx (`xlsx`)
 
+[![BloodPkg](https://bloodpkg.org/badge/adonm/blood-xlsx.svg)](https://bloodpkg.org/pkg/adonm/blood-xlsx/)
+
 Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero FFI) **Excel `.xlsx` (OOXML SpreadsheetML)** workbook and worksheet reader and writer in memory.
 
 Built solely on Blood's standard library and first-party `zip` and streaming `xml` (`caps: []`) packages, with zero `unsafe` code and zero native dependencies.
