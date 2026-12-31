@@ -16,7 +16,7 @@ Built solely on Blood's standard library and first-party `zip` and streaming `xm
 
 ## Installation
 
-Add `xlsx` to your Blood package (targets Blood `v0.0.25`):
+Add `xlsx` to your Blood package (targets Blood `v0.0.28`):
 
 ```sh
 blood pkg add --name xlsx github:adonm/blood-xlsx@v0.1.0
