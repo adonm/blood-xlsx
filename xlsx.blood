@@ -396,6 +396,71 @@ priv fn ascii_lower(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
+@inline(always)
+priv fn span_eq_ci(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len() != bb.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let x = a[i]
+        let y = bb[i]
+        if x != y {
+            let xl = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
+            let yl = if y >= 'A' && y <= 'Z' { y + 32 } else { y }
+            if xl != yl { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+@inline
+priv fn bytes_has_amp(a: [u8]) -> bool {
+    for i in 0..a.len() {
+        if a[i] == '&' { return true }
+    }
+    false
+}
+
+@inline
+priv fn slice_trim_ascii(raw: [u8]) -> [u8] {
+    let n = raw.len
+    let start: u64 = 0
+    while start < n && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\n' || raw[start] == '\r') {
+        start += 1
+    }
+    let end = n
+    while end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\n' || raw[end - 1] == '\r') {
+        end -= 1
+    }
+    raw[start..end]
+}
+
+@inline
+priv fn parse_u64_trim_bytes(raw: [u8]) -> Option<u64> {
+    let t = slice_trim_ascii(raw)
+    if t.len() == 0 { return .None }
+    let i: u64 = 0
+    if t.len() > 20 { return .None }
+    let acc: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = acc * 10 + d
+        i += 1
+    }
+    .Some(acc)
+}
+
+@inline
+priv fn parse_u64_trim_bytes_fallback(raw: [u8]) -> Option<u64> {
+    if parse_u64_trim_bytes(raw) is .Some(v) { return .Some(v) }
+    let s = (try std.bytes.to_str(raw)).ok() ?? ""
+    (try std.num.parse_u64(s.trim())).ok()
+}
+
 priv fn find_sheet_entry(entries: [SheetEntry], name: str) -> Option<u64> {
     for i in 0..entries.len() {
         if entries[i].name == name {
@@ -462,8 +527,7 @@ priv fn parse_workbook_sheets(xml_bytes: [u8]) -> Vec<SheetEntry> fails { Error 
             .Token { token } => {
                 let buf = sc.buffer()
                 if token.kind is .StartTag || token.kind is .EmptyTag {
-                    let tag = ascii_lower(std.text.from_utf8_lossy(token.local(buf)))
-                    if tag == "sheet" {
+                    if span_eq_ci(token.local(buf), "sheet") {
                         let name = match token.attr(buf, "name") {
                             .Some(a) => a.value(buf)
                             .None => ""
@@ -500,8 +564,7 @@ priv fn parse_workbook_rels(xml_bytes: [u8]) -> Map<str, str> fails { Error } {
             .Token { token } => {
                 let buf = sc.buffer()
                 if token.kind is .StartTag || token.kind is .EmptyTag {
-                    let tag = ascii_lower(std.text.from_utf8_lossy(token.local(buf)))
-                    if tag == "relationship" {
+                    if span_eq_ci(token.local(buf), "relationship") {
                         let id = match token.attr(buf, "Id") {
                             .Some(a) => a.value(buf)
                             .None => match token.attr(buf, "id") {
@@ -531,7 +594,7 @@ priv fn parse_shared_strings(xml_bytes: [u8]) -> Vec<str> fails { Error } {
     let sc = xml.Scanner.new()
     sc.push(xml_bytes)
     sc.finish()
-    let strings: Vec<str> = []
+    let strings: Vec<str> = Vec.with_capacity(xml_bytes.len() / 16 + 8)
     let in_si = false
     let in_t = false
     let in_phonetic = false
@@ -546,41 +609,40 @@ priv fn parse_shared_strings(xml_bytes: [u8]) -> Vec<str> fails { Error } {
                 let buf = sc.buffer()
                 match token.kind {
                     .StartTag => {
-                        let tag = ascii_lower(std.text.from_utf8_lossy(token.local(buf)))
-                        if tag == "si" {
+                        let tag = token.local(buf)
+                        if span_eq_ci(tag, "si") {
                             in_si = true
                             in_t = false
                             in_phonetic = false
                             cur_buf.clear()
-                        } else if tag == "rph" {
+                        } else if span_eq_ci(tag, "rph") {
                             in_phonetic = true
-                        } else if tag == "t" && in_si && !in_phonetic {
+                        } else if span_eq_ci(tag, "t") && in_si && !in_phonetic {
                             in_t = true
                         }
                     }
                     .EmptyTag => {
-                        let tag = ascii_lower(std.text.from_utf8_lossy(token.local(buf)))
-                        if tag == "si" {
+                        if span_eq_ci(token.local(buf), "si") {
                             strings.push("")
                         }
                     }
                     .Text => {
                         if in_t && in_si && !in_phonetic {
-                            cur_buf.push_str(xml.decode(token.content(buf)))
+                            xml.decode_into(token.content(buf), mut cur_buf)
                         }
                     }
                     .Cdata => {
                         if in_t && in_si && !in_phonetic {
-                            cur_buf.push_str(std.text.from_utf8_lossy(token.content(buf)))
+                            cur_buf.push_bytes(token.content(buf))
                         }
                     }
                     .EndTag => {
-                        let tag = ascii_lower(std.text.from_utf8_lossy(token.local(buf)))
-                        if tag == "t" {
+                        let tag = token.local(buf)
+                        if span_eq_ci(tag, "t") {
                             in_t = false
-                        } else if tag == "rph" {
+                        } else if span_eq_ci(tag, "rph") {
                             in_phonetic = false
-                        } else if tag == "si" && in_si {
+                        } else if span_eq_ci(tag, "si") && in_si {
                             strings.push(cur_buf.to_str() ?? "")
                             cur_buf.clear()
                             in_si = false
@@ -597,12 +659,12 @@ priv fn parse_shared_strings(xml_bytes: [u8]) -> Vec<str> fails { Error } {
 }
 
 /// Convert an Excel cell coordinate like `"A1"` or `"AA10"` into a 0-based column index (`A=0, AA=26`).
-priv fn parse_cell_col_idx(cell_ref: str) -> Option<u64> fails { Error } {
-    let b: [u8] = cell_ref
+@inline
+priv fn parse_cell_col_idx(cell_ref: [u8]) -> Option<u64> fails { Error } {
     let col: u64 = 0
     let seen_letter = false
-    for i in 0..b.len() {
-        let c = b[i]
+    for i in 0..cell_ref.len() {
+        let c = cell_ref[i]
         if c >= 'A' && c <= 'Z' {
             col = col * 26 + (c - 'A').to_u64() + 1
             seen_letter = true
@@ -613,13 +675,40 @@ priv fn parse_cell_col_idx(cell_ref: str) -> Option<u64> fails { Error } {
             break
         }
         if col > MAX_EXCEL_COLS {
-            fail .InvalidXml("cell reference '$cell_ref' exceeds $MAX_EXCEL_COLS columns")
+            let shown = std.text.from_utf8_lossy(cell_ref)
+            fail .InvalidXml("cell reference '$shown' exceeds $MAX_EXCEL_COLS columns")
         }
     }
     if !seen_letter || col == 0 {
         return .None
     }
     .Some(col - 1)
+}
+
+@inline
+priv fn parse_cell_col_raw(raw: [u8]) -> Option<u64> fails { Error } {
+    if bytes_has_amp(raw) {
+        let s = xml.decode(raw)
+        let b: [u8] = s
+        return parse_cell_col_idx(b)?
+    }
+    parse_cell_col_idx(raw)?
+}
+
+@inline
+priv fn attr_raw_local(t: xml.Token, buf: [u8], name: str) -> Option<[u8]> {
+    let it = t.attrs(buf)
+    loop {
+        match it.next(buf) {
+            .Some(a) => {
+                if a.named(buf, name) {
+                    return .Some(a.raw_value(buf))
+                }
+            }
+            .None => break
+        }
+    }
+    .None
 }
 
 /// Convert a 0-based column index into an Excel column label (`0 -> "A"`, `26 -> "AA"`).
@@ -652,6 +741,7 @@ priv fn has_float_syntax(s: str) -> bool {
     false
 }
 
+@inline
 priv fn parse_numeric_cell(raw: str) -> Cell {
     let t = raw.trim()
     if t.is_empty() { return .Empty }
@@ -668,6 +758,39 @@ priv fn parse_numeric_cell(raw: str) -> Cell {
     .Text(t)
 }
 
+@inline
+priv fn parse_numeric_cell_bytes(raw: [u8]) -> Cell {
+    let t = slice_trim_ascii(raw)
+    if t.len() == 0 { return .Empty }
+    // Fast path: plain base-10 integer fitting in i64 (no '+', float syntax or separators).
+    let neg = t[0] == '-'
+    let i: u64 = if neg { 1 } else { 0 }
+    if i < t.len() && t.len() - i <= 19 {
+        let mag: u64 = 0
+        let ok = true
+        let j = i
+        while j < t.len() {
+            let c = t[j]
+            if c < '0' || c > '9' { ok = false; break }
+            mag = mag * 10 + (c - '0').to_u64()
+            j += 1
+        }
+        if ok && j > i {
+            let max_mag = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+            if mag <= max_mag {
+                let iv: i64 = if neg {
+                    if mag == 9223372036854775808u64 { std.i64.MIN } else { -(mag.to_i64()) }
+                } else {
+                    mag.to_i64()
+                }
+                return .Integer(iv)
+            }
+        }
+    }
+    let s = (try std.bytes.to_str(raw)).ok() ?? ""
+    parse_numeric_cell(s)
+}
+
 priv fn format_number_xml(f: f64) -> str fails { Error } {
     if !std.f64.is_finite(f) {
         fail .InvalidInput("cannot encode non-finite float in xlsx cell")
@@ -680,6 +803,7 @@ priv fn format_number_xml(f: f64) -> str fails { Error } {
     }
 }
 
+@inline
 priv fn put_cell(
     mut row: Vec<Cell>,
     col: u64,
@@ -695,7 +819,6 @@ priv fn put_cell(
             fail .InvalidXml("worksheet exceeds $MAX_SHEET_CELLS cells")
         }
         total_cells += add
-        row.reserve(add)
         for _k in 0..add {
             row.push(.Empty)
         }
@@ -705,23 +828,32 @@ priv fn put_cell(
 
 priv fn resolve_row_index(
     mut rows: Vec<Vec<Cell>>,
-    row_attr_opt: Option<str>,
+    row_attr_opt: Option<[u8]>,
     mut padded_rows: u64,
 ) -> u64 fails { Error } {
     let target_idx = match row_attr_opt {
         .None => rows.len()
-        .Some(r_str) => {
-            let t = r_str.trim()
-            if t.is_empty() {
-                rows.len()
-            } else {
-                let .Some(r_num) = (try std.num.parse_u64(t)).ok() else {
-                    fail .InvalidXml("invalid worksheet row index '$r_str'")
-                }
+        .Some(raw) => {
+            let fast = parse_u64_trim_bytes(raw)
+            if fast is .Some(r_num) {
                 if r_num == 0 || r_num > MAX_EXCEL_ROWS {
                     fail .InvalidXml("worksheet row index $r_num out of range 1..=$MAX_EXCEL_ROWS")
                 }
                 r_num - 1
+            } else {
+                let r_str = if bytes_has_amp(raw) { xml.decode(raw) } else { std.text.from_utf8_lossy(raw) }
+                let t = r_str.trim()
+                if t.is_empty() {
+                    rows.len()
+                } else {
+                    let .Some(r_num) = (try std.num.parse_u64(t)).ok() else {
+                        fail .InvalidXml("invalid worksheet row index '$r_str'")
+                    }
+                    if r_num == 0 || r_num > MAX_EXCEL_ROWS {
+                        fail .InvalidXml("worksheet row index $r_num out of range 1..=$MAX_EXCEL_ROWS")
+                    }
+                    r_num - 1
+                }
             }
         }
     }
@@ -742,6 +874,39 @@ priv fn resolve_row_index(
     target_idx
 }
 
+@derive(Eq, Copy)
+priv enum CellKind {
+    Number
+    Shared
+    Inline
+    Str
+    Bool
+    Error
+    Date
+}
+
+@inline
+priv fn cell_kind_from_attr(a: xml.Attribute, buf: [u8]) -> CellKind {
+    let raw = a.raw_value(buf)
+    if bytes_has_amp(raw) {
+        let v = xml.decode(raw)
+        if v == "s" { return .Shared }
+        if v == "inlineStr" { return .Inline }
+        if v == "str" { return .Str }
+        if v == "b" { return .Bool }
+        if v == "e" { return .Error }
+        if v == "d" { return .Date }
+        return .Number
+    }
+    if std.bytes.eq(raw, "s") { return .Shared }
+    if std.bytes.eq(raw, "inlineStr") { return .Inline }
+    if std.bytes.eq(raw, "str") { return .Str }
+    if std.bytes.eq(raw, "b") { return .Bool }
+    if std.bytes.eq(raw, "e") { return .Error }
+    if std.bytes.eq(raw, "d") { return .Date }
+    .Number
+}
+
 priv fn parse_worksheet_rows(
     xml_bytes: [u8],
     shared_strings: [str],
@@ -750,7 +915,7 @@ priv fn parse_worksheet_rows(
     sc.push(xml_bytes)
     sc.finish()
 
-    let rows: Vec<Vec<Cell>> = []
+    let rows: Vec<Vec<Cell>> = Vec.with_capacity(xml_bytes.len() / 128 + 8)
     let total_cells: u64 = 0
     let padded_rows: u64 = 0
 
@@ -761,7 +926,7 @@ priv fn parse_worksheet_rows(
 
     let in_cell = false
     let cur_col: u64 = 0
-    let cur_type = ""
+    let cur_type: CellKind = .Number
     let in_v = false
     let in_is = false
     let in_t = false
@@ -779,29 +944,41 @@ priv fn parse_worksheet_rows(
                 let buf = sc.buffer()
                 match token.kind {
                     .StartTag => {
-                        let tag = ascii_lower(std.text.from_utf8_lossy(token.local(buf)))
-                        if tag == "row" {
-                            let r_attr: Option<str> = match token.attr(buf, "r") {
-                                .Some(a) => .Some(a.value(buf))
-                                .None => .None
-                            }
+                        let tag = token.local(buf)
+                        if span_eq_ci(tag, "row") {
+                            let r_attr = attr_raw_local(token, buf, "r")
                             cur_row_idx = resolve_row_index(mut rows, r_attr, mut padded_rows)?
                             in_row = true
-                            cur_row = []
+                            cur_row = Vec.with_capacity(8)
                             next_col = 0
-                        } else if tag == "c" && in_row {
+                        } else if span_eq_ci(tag, "c") && in_row {
                             in_cell = true
-                            cur_col = match token.attr(buf, "r") {
-                                .Some(a) => parse_cell_col_idx(a.value(buf))? ?? next_col
+                            let r_attr: Option<xml.Attribute> = .None
+                            let t_attr: Option<xml.Attribute> = .None
+                            let it = token.attrs(buf)
+                            loop {
+                                match it.next(buf) {
+                                    .Some(a) => {
+                                        if a.named(buf, "r") {
+                                            r_attr = .Some(a)
+                                        } else if a.named(buf, "t") {
+                                            t_attr = .Some(a)
+                                        }
+                                    }
+                                    .None => break
+                                }
+                            }
+                            cur_col = match r_attr {
+                                .Some(a) => parse_cell_col_raw(a.raw_value(buf))? ?? next_col
                                 .None => next_col
                             }
                             if cur_col >= MAX_EXCEL_COLS {
                                 fail .InvalidXml("cell column index $cur_col exceeds $MAX_EXCEL_COLS")
                             }
                             next_col = cur_col + 1
-                            cur_type = match token.attr(buf, "t") {
-                                .Some(a) => a.value(buf)
-                                .None => "n"
+                            cur_type = match t_attr {
+                                .Some(a) => cell_kind_from_attr(a, buf)
+                                .None => .Number
                             }
                             val_buf.clear()
                             has_val = false
@@ -809,33 +986,31 @@ priv fn parse_worksheet_rows(
                             in_is = false
                             in_t = false
                             in_phonetic = false
-                        } else if tag == "v" && in_cell {
+                        } else if span_eq_ci(tag, "v") && in_cell {
                             in_v = true
                             has_val = true
-                        } else if tag == "is" && in_cell {
+                        } else if span_eq_ci(tag, "is") && in_cell {
                             in_is = true
                             in_phonetic = false
-                        } else if tag == "rph" && in_cell && in_is {
+                        } else if span_eq_ci(tag, "rph") && in_cell && in_is {
                             in_phonetic = true
-                        } else if tag == "t" && in_cell && in_is && !in_phonetic {
+                        } else if span_eq_ci(tag, "t") && in_cell && in_is && !in_phonetic {
                             in_t = true
                             has_val = true
                         }
                     }
                     .EmptyTag => {
-                        let tag = ascii_lower(std.text.from_utf8_lossy(token.local(buf)))
-                        if tag == "row" {
-                            let r_attr: Option<str> = match token.attr(buf, "r") {
-                                .Some(a) => .Some(a.value(buf))
-                                .None => .None
-                            }
+                        let tag = token.local(buf)
+                        if span_eq_ci(tag, "row") {
+                            let r_attr = attr_raw_local(token, buf, "r")
                             let idx = resolve_row_index(mut rows, r_attr, mut padded_rows)?
                             if idx == rows.len() {
                                 rows.push([])
                             }
-                        } else if tag == "c" && in_row {
-                            let cidx = match token.attr(buf, "r") {
-                                .Some(a) => parse_cell_col_idx(a.value(buf))? ?? next_col
+                        } else if span_eq_ci(tag, "c") && in_row {
+                            let r_raw = attr_raw_local(token, buf, "r")
+                            let cidx = match r_raw {
+                                .Some(raw) => parse_cell_col_raw(raw)? ?? next_col
                                 .None => next_col
                             }
                             if cidx >= MAX_EXCEL_COLS {
@@ -843,39 +1018,38 @@ priv fn parse_worksheet_rows(
                             }
                             next_col = cidx + 1
                             put_cell(mut cur_row, cidx, .Empty, mut total_cells)?
-                        } else if tag == "v" && in_cell {
+                        } else if span_eq_ci(tag, "v") && in_cell {
                             has_val = true
-                        } else if tag == "t" && in_cell && in_is && !in_phonetic {
+                        } else if span_eq_ci(tag, "t") && in_cell && in_is && !in_phonetic {
                             has_val = true
                         }
                     }
                     .Text => {
                         if in_cell && (in_v || (in_is && in_t && !in_phonetic)) {
-                            val_buf.push_str(xml.decode(token.content(buf)))
+                            xml.decode_into(token.content(buf), mut val_buf)
                         }
                     }
                     .Cdata => {
                         if in_cell && (in_v || (in_is && in_t && !in_phonetic)) {
-                            val_buf.push_str(std.text.from_utf8_lossy(token.content(buf)))
+                            val_buf.push_bytes(token.content(buf))
                         }
                     }
                     .EndTag => {
-                        let tag = ascii_lower(std.text.from_utf8_lossy(token.local(buf)))
-                        if tag == "v" {
+                        let tag = token.local(buf)
+                        if span_eq_ci(tag, "v") {
                             in_v = false
-                        } else if tag == "t" {
+                        } else if span_eq_ci(tag, "t") {
                             in_t = false
-                        } else if tag == "rph" {
+                        } else if span_eq_ci(tag, "rph") {
                             in_phonetic = false
-                        } else if tag == "is" {
+                        } else if span_eq_ci(tag, "is") {
                             in_is = false
                             in_phonetic = false
-                        } else if tag == "c" && in_cell {
-                            let raw = val_buf.to_str() ?? ""
+                        } else if span_eq_ci(tag, "c") && in_cell {
                             let cell_val: Cell = if !has_val {
                                 .Empty
-                            } else if cur_type == "s" {
-                                if (try std.num.parse_u64(raw.trim())).ok() is .Some(si) {
+                            } else if cur_type is .Shared {
+                                if parse_u64_trim_bytes_fallback(val_buf.view_of()) is .Some(si) {
                                     if si < shared_strings.len() {
                                         .Text(shared_strings[si].clone())
                                     } else {
@@ -884,21 +1058,22 @@ priv fn parse_worksheet_rows(
                                 } else {
                                     .Empty
                                 }
-                            } else if cur_type == "inlineStr" || cur_type == "str" || cur_type == "d" {
+                            } else if cur_type is .Inline || cur_type is .Str || cur_type is .Date {
+                                let raw = val_buf.to_str() ?? ""
                                 .Text(move raw)
-                            } else if cur_type == "b" {
-                                let low = ascii_lower(raw.trim())
-                                if low == "1" || low == "true" {
+                            } else if cur_type is .Bool {
+                                let tb = slice_trim_ascii(val_buf.view_of())
+                                if span_eq_ci(tb, "1") || span_eq_ci(tb, "true") {
                                     .Bool(true)
-                                } else if low == "0" || low == "false" {
+                                } else if span_eq_ci(tb, "0") || span_eq_ci(tb, "false") {
                                     .Bool(false)
                                 } else {
                                     .Empty
                                 }
-                            } else if cur_type == "e" {
+                            } else if cur_type is .Error {
                                 .Empty
                             } else {
-                                parse_numeric_cell(raw)
+                                parse_numeric_cell_bytes(val_buf.view_of())
                             }
                             put_cell(mut cur_row, cur_col, move cell_val, mut total_cells)?
                             in_cell = false
@@ -907,7 +1082,7 @@ priv fn parse_worksheet_rows(
                             in_t = false
                             in_phonetic = false
                             val_buf.clear()
-                        } else if tag == "row" && in_row {
+                        } else if span_eq_ci(tag, "row") && in_row {
                             if cur_row_idx == rows.len() {
                                 rows.push(move cur_row)
                             } else if cur_row_idx < rows.len() {
